@@ -1,0 +1,2027 @@
+<!DOCTYPE html>
+<html lang="es" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Nmap Command Builder</title>
+  <link rel="manifest" href="./manifest.json">
+  <meta name="theme-color" content="#2563eb">
+  <link rel="apple-touch-icon" href="./icon.svg">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: { extend: { fontFamily: { mono: ['JetBrains Mono','Fira Code','ui-monospace','monospace'] } } }
+    }
+  </script>
+  <style>
+    :focus-visible { outline: 2px solid #3b82f6; outline-offset: 2px; }
+    .fade-in { animation: fadeIn .25s ease-out; }
+    @keyframes fadeIn { from { opacity:0; transform:translateY(6px); } to { opacity:1; transform:none; } }
+    .code-scroll { overflow-x: auto; }
+    ::-webkit-scrollbar { width:5px; height:5px; }
+    ::-webkit-scrollbar-thumb { background:#475569; border-radius:9px; }
+    .opt-card { transition: border-color .15s, background .15s; }
+    .opt-card:focus-visible { outline: 2px solid #3b82f6; }
+  </style>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen antialiased">
+<div id="app"></div>
+
+<script>
+// ═══════════════════════════════════════════════════════════
+//  STATE
+// ═══════════════════════════════════════════════════════════
+const S = {
+  screen: 'landing',   // landing | auth | wizard | result
+  step: 0,
+  showErrors: false,
+  theme: localStorage.getItem('ncb-theme') || 'dark',
+  auth: { confirmOwnership:false, confirmScope:false, confirmEffects:false, confirmNoMisuse:false,
+          ticket:'', reference:'', project:'', authDate:'' },
+  answers: {
+    targetType: 'ip', targetValue: '',
+    purpose: ['ports'],
+    portScope: 'top1000', portValue: '',
+    serviceDetection: 'none',
+    osDetection: 'none',
+    speed: 'conservative',
+    riskTolerance: 'low',
+    environment: 'lab',
+    outputFormat: 'stdout', outputFile: ''
+  },
+  result: null,
+  conflictId: null,
+  historyOpen: false,
+  analyzeCmd: '',
+  analyzed: null,
+  analyzeOutputText: '',
+  parsedOutput: null
+};
+
+function applyTheme() {
+  document.documentElement.classList.toggle('dark', S.theme === 'dark');
+  localStorage.setItem('ncb-theme', S.theme);
+}
+applyTheme();
+
+// ─── PWA service worker ───────────────────────────────────
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(() => {}));
+}
+
+// ─── Zoom ──────────────────────────────────────────────────
+let zoom = parseFloat(localStorage.getItem('ncb-zoom') || '1');
+function applyZoom() {
+  document.documentElement.style.zoom = zoom;
+  localStorage.setItem('ncb-zoom', String(zoom));
+  document.querySelectorAll('.zoom-pct').forEach(el => { el.textContent = Math.round(zoom * 100) + '%'; });
+}
+function zoomIn()    { zoom = Math.min(2.0, parseFloat((zoom + 0.1).toFixed(1))); applyZoom(); }
+function zoomOut()   { zoom = Math.max(0.5, parseFloat((zoom - 0.1).toFixed(1))); applyZoom(); }
+function zoomReset() { zoom = 1.0; applyZoom(); }
+document.addEventListener('keydown', e => {
+  if (!e.ctrlKey) return;
+  if (e.key === '+' || e.key === '=') { e.preventDefault(); zoomIn(); }
+  else if (e.key === '-')             { e.preventDefault(); zoomOut(); }
+  else if (e.key === '0')            { e.preventDefault(); zoomReset(); }
+});
+applyZoom();
+
+// ═══════════════════════════════════════════════════════════
+//  SEEDED RANDOM  (same target → same simulated output)
+// ═══════════════════════════════════════════════════════════
+function hashStr(s) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+  return h >>> 0;
+}
+function seededRand(seed) {
+  let s = seed >>> 0;
+  return () => { s = Math.imul(s ^ (s >>> 15), s | 1) ^ (Math.imul(s ^ (s >>> 7), s | 61)); return ((s ^ (s >>> 14)) >>> 0) / 0x100000000; };
+}
+function pick(rand, arr) { return arr[Math.floor(rand() * arr.length)]; }
+
+// ═══════════════════════════════════════════════════════════
+//  SIMULATOR DATA
+// ═══════════════════════════════════════════════════════════
+const SIM_PROFILES = [
+  { name:'web', os:['Linux 5.4 - 5.11','Linux 4.15 - 5.6'],
+    ports:[
+      {p:22,  proto:'tcp', svc:'ssh',      v:['OpenSSH 8.2p1 Ubuntu 4ubuntu0.9','OpenSSH 7.9p1 Debian 10','OpenSSH 9.0p1']},
+      {p:80,  proto:'tcp', svc:'http',     v:['Apache httpd 2.4.54 ((Ubuntu))','nginx 1.22.1','Apache httpd 2.4.41 ((Debian))']},
+      {p:443, proto:'tcp', svc:'ssl/http', v:['Apache httpd 2.4.54 ((Ubuntu))','nginx 1.22.1']},
+      {p:8080,proto:'tcp', svc:'http',     v:['Apache Tomcat 10.1.5','Jetty 9.4.44.v20210927'], opt:true},
+    ]},
+  { name:'db', os:['Linux 4.15 - 5.6','Linux 5.4 - 5.11'],
+    ports:[
+      {p:22,  proto:'tcp', svc:'ssh',        v:['OpenSSH 8.2p1 Ubuntu','OpenSSH 7.9p1']},
+      {p:3306,proto:'tcp', svc:'mysql',      v:['MySQL 8.0.33-0ubuntu0.20.04.2','MySQL 5.7.42']},
+      {p:5432,proto:'tcp', svc:'postgresql', v:['PostgreSQL DB 14.8','PostgreSQL DB 13.11'], opt:true},
+    ]},
+  { name:'windows', os:['Windows Server 2019','Windows Server 2016','Windows 10 1903 - 21H2'],
+    ports:[
+      {p:80,  proto:'tcp', svc:'http',          v:['Microsoft IIS httpd 10.0','Microsoft IIS httpd 8.5']},
+      {p:135, proto:'tcp', svc:'msrpc',         v:['Microsoft Windows RPC']},
+      {p:139, proto:'tcp', svc:'netbios-ssn',   v:['Microsoft Windows netbios-ssn']},
+      {p:445, proto:'tcp', svc:'microsoft-ds',  v:['Windows Server 2019 microsoft-ds']},
+      {p:3389,proto:'tcp', svc:'ms-wbt-server', v:['Microsoft Terminal Services'], opt:true},
+    ]},
+  { name:'mixed', os:['Linux 3.2 - 4.9','Linux 4.15 - 5.6'],
+    ports:[
+      {p:22,  proto:'tcp', svc:'ssh',  v:['OpenSSH 7.4p1','Dropbear sshd 2020.81']},
+      {p:80,  proto:'tcp', svc:'http', v:['lighttpd 1.4.67','Apache httpd 2.2.34'], opt:true},
+      {p:443, proto:'tcp', svc:'ssl/http', v:['nginx 1.18.0'], opt:true},
+      {p:8888,proto:'tcp', svc:'http', v:['Werkzeug/2.3.0 Python/3.10.12'], opt:true},
+    ]},
+];
+const SIM_MAC_VENDORS = ['(Cisco Systems)','(Dell)','(VMware)','(Intel Corporate)','(ASUSTeK COMPUTER)',''];
+
+function generateSimulatedOutput(answers) {
+  const rand = seededRand(hashStr(answers.targetValue || 'default'));
+  const profile = pick(rand, SIM_PROFILES);
+  const pingOnly = answers.purpose.length === 1 && answers.purpose[0] === 'ping';
+  const showVersion = answers.serviceDetection !== 'none';
+  const showOS = answers.osDetection === 'yes';
+  const latencyMulti = {fast:0.0003,normal:0.0008,conservative:0.0015,'very-conservative':0.003,unknown:0.0015};
+  const latBase = latencyMulti[answers.speed] || 0.0008;
+
+  // How many ports to show based on scope
+  const maxOpen = {common:2,top100:3,top1000:4,'all-tcp':5,specific:1,'port-list':2,range:3}[answers.portScope] || 3;
+
+  // Filter profile ports
+  const allPorts = profile.ports.filter(pt => !pt.opt || rand() > 0.4).slice(0, maxOpen);
+  const notShown = Math.max(0, ({common:20,top100:100,top1000:1000,'all-tcp':65535,specific:1,'port-list':10,range:100}[answers.portScope]||1000) - allPorts.length);
+
+  // CIDR: generate multiple hosts
+  let hosts = [{ ip: answers.targetValue, hostname: null }];
+  if (answers.targetType === 'cidr') {
+    const base = answers.targetValue.split('/')[0].split('.');
+    const count = Math.min(5, Math.floor(rand() * 4) + 2);
+    hosts = Array.from({length: count}, (_, i) => {
+      const last = Math.floor(rand() * 253) + 1;
+      return { ip: `${base[0]}.${base[1]}.${base[2]}.${last}`, hostname: null };
+    });
+  } else if (answers.targetType === 'domain') {
+    hosts = [{ ip: `${Math.floor(rand()*220+10)}.${Math.floor(rand()*220+10)}.${Math.floor(rand()*220+10)}.${Math.floor(rand()*220+10)}`, hostname: answers.targetValue }];
+  } else if (answers.targetType === 'list') {
+    hosts = answers.targetValue.split(/[\s,]+/).filter(Boolean).map(ip => ({ip, hostname:null}));
+  }
+
+  const nmapVer = pick(rand, ['7.94','7.93','7.92']);
+  const now = new Date();
+  const dateStr = now.toLocaleDateString('es-ES',{year:'numeric',month:'2-digit',day:'2-digit'}).split('/').reverse().join('-');
+  const timeStr = now.toLocaleTimeString('es-ES',{hour:'2-digit',minute:'2-digit'});
+
+  let lines = [`Starting Nmap ${nmapVer} ( https://nmap.org ) at ${dateStr} ${timeStr} CET`];
+
+  // Show max 3 hosts to avoid huge output; summarize the rest
+  const shown = hosts.slice(0, 3);
+  const hidden = hosts.length - shown.length;
+
+  for (const host of shown) {
+    const lat = (latBase + rand() * latBase).toFixed(5);
+    const label = host.hostname ? `${host.hostname} (${host.ip})` : host.ip;
+    lines.push(`\nNmap scan report for ${label}`);
+    lines.push(`Host is up (${lat}s latency).`);
+    if (answers.targetType !== 'ip') {
+      lines.push(`MAC Address: ${['AA','BB','CC'].map(()=>Math.floor(rand()*256).toString(16).padStart(2,'0').toUpperCase()).join(':')}:${Math.floor(rand()*65536).toString(16).padStart(4,'0').toUpperCase().match(/../g).join(':')} ${pick(rand,SIM_MAC_VENDORS)}`);
+    }
+    if (pingOnly) continue;
+
+    if (notShown > 0) lines.push(`Not shown: ${notShown} closed tcp ports (conn-refused)`);
+
+    // Column header
+    const hdr = showVersion ? 'PORT      STATE  SERVICE       VERSION' : 'PORT      STATE  SERVICE';
+    lines.push(hdr);
+
+    for (const pt of allPorts) {
+      const portStr = `${pt.p}/${pt.proto}`.padEnd(9);
+      const state = 'open  ';
+      const svc = pt.svc.padEnd(13);
+      const ver = showVersion ? pick(rand, pt.v) : '';
+      lines.push(`${portStr} ${state} ${svc} ${ver}`.trimEnd());
+    }
+
+    if (showOS) {
+      lines.push('');
+      const osGuess = pick(rand, profile.os);
+      const pct1 = Math.floor(rand() * 10) + 90;
+      const pct2 = pct1 - Math.floor(rand() * 10) - 3;
+      lines.push(`Aggressive OS guesses: ${osGuess} (${pct1}%), ${pick(rand, SIM_PROFILES.find(p=>p.name!==profile.name)?.os || profile.os)} (${pct2}%)`);
+      lines.push('No exact OS matches for host (test conditions non-ideal).');
+      lines.push('Network Distance: 1 hop');
+    }
+  }
+
+  if (hidden > 0) lines.push(`\n[... ${hidden} host${hidden>1?'s':''} adicional${hidden>1?'es':''} omitido${hidden>1?'s':''} para brevedad ...]`);
+
+  const scanSec = (latBase * 1000 * allPorts.length * hosts.length + rand() * 5).toFixed(2);
+  const hostUp = hosts.length;
+  const totalIPs = answers.targetType === 'cidr' ? Math.pow(2, 32 - parseInt(answers.targetValue.split('/')[1])) - 2 : hosts.length;
+  lines.push(`\nNmap done: ${totalIPs} IP address${totalIPs !== 1 ? 'es' : ''} (${hostUp} host${hostUp !== 1 ? 's' : ''} up) scanned in ${scanSec} seconds`);
+
+  return lines.join('\n');
+}
+
+// ═══════════════════════════════════════════════════════════
+//  SCAN DURATION & IMPACT CALCULATOR
+// ═══════════════════════════════════════════════════════════
+function estimateScan(answers) {
+  let hosts = 1;
+  if (answers.targetType === 'cidr') {
+    const prefix = parseInt((answers.targetValue.split('/')[1]) || 24);
+    hosts = Math.min(Math.pow(2, 32 - prefix) - 2, 65534);
+  } else if (answers.targetType === 'list') {
+    hosts = answers.targetValue.split(/[\s,]+/).filter(Boolean).length;
+  }
+
+  const portsMap = {common:20, top100:100, top1000:1000, specific:1, 'port-list': Math.max(1,(answers.portValue||'').split(',').filter(Boolean).length), range: (() => { const m=(answers.portValue||'').match(/^(\d+)-(\d+)$/); return m ? +m[2]-+m[1]+1 : 100; })(), 'all-tcp':65535};
+  const ports = portsMap[answers.portScope] || 1000;
+
+  const timingPPS = {'very-conservative':50, conservative:200, normal:1000, fast:4000, unknown:200};
+  const pps = timingPPS[answers.speed] || 1000;
+
+  const svcFactor = {none:1, basic:3, detailed:8}[answers.serviceDetection] || 1;
+  const osFactor = answers.osDetection === 'yes' ? 1.3 : 1;
+
+  const scanPPS = pps / svcFactor / osFactor;
+  const totalPackets = hosts * ports * (answers.serviceDetection !== 'none' ? 6 : 2);
+  const seconds = totalPackets / scanPPS;
+
+  const bytesPerPkt = answers.serviceDetection !== 'none' ? 180 : 60;
+  const bps = scanPPS * bytesPerPkt;
+
+  function fmt(s) {
+    if (s < 60) return `~${Math.max(1,Math.round(s))}s`;
+    if (s < 3600) return `~${Math.floor(s/60)}m ${Math.round(s%60)}s`;
+    if (s < 86400) return `~${Math.floor(s/3600)}h ${Math.floor((s%3600)/60)}m`;
+    return `~${(s/86400).toFixed(1)} días`;
+  }
+  function fmtBps(b) {
+    if (b < 1024) return `${Math.round(b)} B/s`;
+    if (b < 1048576) return `${(b/1024).toFixed(1)} KB/s`;
+    return `${(b/1048576).toFixed(2)} MB/s`;
+  }
+  function fmtN(n) {
+    if (n < 1000) return n.toString();
+    if (n < 1000000) return `${(n/1000).toFixed(1)}K`;
+    return `${(n/1000000).toFixed(2)}M`;
+  }
+
+  const risk = seconds > 3600 ? 'alto' : seconds > 300 ? 'moderado' : 'bajo';
+  const riskColor = risk === 'alto' ? 'red' : risk === 'moderado' ? 'amber' : 'green';
+
+  const tips = [];
+  if (seconds > 3600) tips.push('Considera dividir el escaneo en rangos más pequeños.');
+  if (bps > 500000) tips.push('El tráfico generado puede ser perceptible en la red. Avisa al equipo de operaciones.');
+  if (answers.portScope === 'all-tcp') tips.push('Escanear todos los puertos multiplica el tiempo por ~65x respecto a top 1000.');
+  if (answers.serviceDetection === 'detailed') tips.push('La detección detallada multiplica el tiempo hasta ×8 respecto a sin detección.');
+  if (answers.environment === 'production' && seconds > 300) tips.push('En producción: programa el análisis en ventana de mantenimiento.');
+
+  return { hosts, ports, seconds, totalPackets, pps: Math.round(scanPPS), bps, fmt, fmtBps, fmtN, risk, riskColor, tips, speed: answers.speed };
+}
+
+// ═══════════════════════════════════════════════════════════
+//  OUTPUT ANALYZER  (parsear salida real de Nmap)
+// ═══════════════════════════════════════════════════════════
+const PORT_RISK_DB = {
+  21:{risk:'critical',label:'FTP',why:'Protocolo sin cifrado. Credenciales y datos viajan en texto plano. Sustituir por SFTP/FTPS.'},
+  23:{risk:'critical',label:'Telnet',why:'Sin cifrado. Credenciales visibles en la red. Migrar inmediatamente a SSH.'},
+  512:{risk:'critical',label:'rexec',why:'Ejecución remota sin cifrado.'},
+  513:{risk:'critical',label:'rlogin',why:'Acceso remoto sin cifrado.'},
+  514:{risk:'critical',label:'rsh',why:'Remote Shell sin autenticación robusta ni cifrado.'},
+  69:{risk:'critical',label:'TFTP',why:'Transferencia de archivos sin autenticación.'},
+  3306:{risk:'high',label:'MySQL',why:'Base de datos expuesta. Solo debería ser accesible desde localhost o red interna.'},
+  1433:{risk:'high',label:'MSSQL',why:'SQL Server expuesto. Objetivo frecuente de ataques.'},
+  5432:{risk:'high',label:'PostgreSQL',why:'Base de datos expuesta directamente.'},
+  27017:{risk:'high',label:'MongoDB',why:'MongoDB expuesto. Versiones antiguas sin autenticación por defecto.'},
+  6379:{risk:'high',label:'Redis',why:'Redis expuesto. Sin autenticación en muchas configuraciones por defecto.'},
+  9200:{risk:'high',label:'Elasticsearch',why:'Puede contener datos sensibles accesibles sin autenticación.'},
+  5900:{risk:'high',label:'VNC',why:'Acceso gráfico remoto, frecuentemente con contraseñas débiles o sin ellas.'},
+  3389:{risk:'high',label:'RDP',why:'Escritorio remoto Windows. Vector de BlueKeep, EternalBlue y ataques de fuerza bruta.'},
+  445:{risk:'high',label:'SMB',why:'Vector frecuente de ransomware (WannaCry, NotPetya). Restringir acceso.'},
+  139:{risk:'high',label:'NetBIOS/SMB',why:'NetBIOS expuesto. Puede revelar recursos compartidos y credenciales.'},
+  2181:{risk:'high',label:'ZooKeeper',why:'Sin autenticación por defecto. No exponer a Internet.'},
+  1099:{risk:'high',label:'Java RMI',why:'Vector de deserialización y ejecución remota de código.'},
+  11211:{risk:'high',label:'Memcached',why:'Sin autenticación, puede ser abusado para ataques de amplificación.'},
+  2049:{risk:'medium',label:'NFS',why:'Verificar permisos de exports. No exponer a Internet.'},
+  111:{risk:'medium',label:'RPCbind',why:'Puede revelar servicios disponibles. Restringir con firewall.'},
+  161:{risk:'medium',label:'SNMP',why:'Puede revelar información sensible de configuración de red.'},
+  25:{risk:'medium',label:'SMTP',why:'Verificar que no sea un open relay. Revisar configuración TLS.'},
+  110:{risk:'medium',label:'POP3',why:'Sin cifrado. Migrar a POP3S (puerto 995).'},
+  143:{risk:'medium',label:'IMAP',why:'Sin cifrado. Migrar a IMAPS (puerto 993).'},
+  389:{risk:'medium',label:'LDAP',why:'Sin cifrado. Migrar a LDAPS (puerto 636).'},
+  8080:{risk:'medium',label:'HTTP-alt',why:'Verificar que no esté expuesto accidentalmente en producción.'},
+  8888:{risk:'medium',label:'HTTP-alt',why:'Puerto de desarrollo frecuente. Verificar que no esté expuesto.'},
+  9090:{risk:'medium',label:'HTTP-alt',why:'Verificar qué servicio escucha aquí.'},
+  80:{risk:'medium',label:'HTTP',why:'Tráfico sin cifrar. Redirigir todo el tráfico a HTTPS (443).'},
+  22:{risk:'low',label:'SSH',why:'Protocolo cifrado. Verifica que use autenticación por clave, no contraseña.'},
+  443:{risk:'low',label:'HTTPS',why:'Tráfico cifrado. Verifica la configuración TLS (versión y cifrados).'},
+  8443:{risk:'low',label:'HTTPS-alt',why:'Verifica la configuración TLS.'},
+  993:{risk:'low',label:'IMAPS',why:'IMAP cifrado. Correcto.'},
+  995:{risk:'low',label:'POP3S',why:'POP3 cifrado. Correcto.'},
+  465:{risk:'low',label:'SMTPS',why:'SMTP cifrado. Correcto.'},
+  587:{risk:'low',label:'Submission',why:'Puerto de envío de correo. Verifica autenticación requerida.'},
+  636:{risk:'low',label:'LDAPS',why:'LDAP cifrado. Correcto.'},
+  53:{risk:'low',label:'DNS',why:'Verifica que no permita transferencias de zona no autorizadas.'},
+};
+const SVC_RISK_DB = {
+  telnet:'critical', ftp:'critical', rsh:'critical', rlogin:'critical', tftp:'critical',
+  mysql:'high', 'ms-sql-s':'high', mongodb:'high', redis:'high', vnc:'high',
+  'ms-wbt-server':'high', 'microsoft-ds':'high', 'netbios-ssn':'high', memcached:'high',
+  postgresql:'high', elasticsearch:'high',
+  http:'medium', smtp:'medium', snmp:'medium', nfs:'medium', rpcbind:'medium',
+  pop3:'medium', imap:'medium', ldap:'medium',
+  ssh:'low', https:'low', 'ssl/http':'low', imaps:'low', smtps:'low', pop3s:'low', ldaps:'low', domain:'low',
+};
+
+function parseNmapOutput(raw) {
+  if (!raw || !raw.trim()) return null;
+  const lines = raw.split(/\r?\n/);
+  const hosts = [];
+  let current = null;
+  let totalScanned = null, hostsUp = null, scanTime = null;
+
+  for (const line of lines) {
+    const reportMatch = line.match(/^Nmap scan report for (.+?)(?:\s+\((.+?)\))?$/);
+    if (reportMatch) {
+      if (current) hosts.push(current);
+      current = { label: reportMatch[1], ip: reportMatch[2] || reportMatch[1], ports: [], os: null, latency: null };
+      continue;
+    }
+    if (!current) continue;
+
+    const latMatch = line.match(/Host is up \(([\d.]+)s latency\)/);
+    if (latMatch) { current.latency = latMatch[1]; continue; }
+
+    const portMatch = line.match(/^(\d+)\/(tcp|udp)\s+(open|closed|filtered|open\|filtered)\s+(\S+)(?:\s+(.+))?$/);
+    if (portMatch) {
+      const [, portNum, proto, state, svc, version] = portMatch;
+      const port = parseInt(portNum);
+      const portRisk = PORT_RISK_DB[port];
+      const svcRisk = SVC_RISK_DB[svc.toLowerCase()];
+      const risk = portRisk?.risk || svcRisk || 'info';
+      current.ports.push({ port, proto, state, svc, version: version || '', risk,
+        label: portRisk?.label || svc, why: portRisk?.why || '' });
+      continue;
+    }
+    const osMatch = line.match(/^(?:Aggressive OS guesses|OS details?): (.+)$/);
+    if (osMatch) { current.os = osMatch[1]; continue; }
+  }
+  if (current) hosts.push(current);
+
+  const doneMatch = raw.match(/Nmap done: ([\d,]+) IP address(?:es)? \((\d+) hosts? up\) scanned in ([\d.]+) seconds/);
+  if (doneMatch) { totalScanned = doneMatch[1]; hostsUp = doneMatch[2]; scanTime = doneMatch[3]; }
+
+  if (!hosts.length && !doneMatch) return null;
+
+  const allPorts = hosts.flatMap(h => h.ports.filter(p => p.state === 'open'));
+  const critical = allPorts.filter(p => p.risk === 'critical');
+  const high = allPorts.filter(p => p.risk === 'high');
+  const medium = allPorts.filter(p => p.risk === 'medium');
+  const low = allPorts.filter(p => p.risk === 'low');
+
+  return { hosts, totalScanned, hostsUp, scanTime, critical, high, medium, low };
+}
+
+// ═══════════════════════════════════════════════════════════
+//  HISTORY
+// ═══════════════════════════════════════════════════════════
+function loadHistory() {
+  try { return JSON.parse(localStorage.getItem('ncb-history') || '[]'); } catch { return []; }
+}
+function saveToHistory(cmd, riskLevel) {
+  const h = loadHistory();
+  h.unshift({ cmd, riskLevel, date: new Date().toLocaleString('es-ES') });
+  localStorage.setItem('ncb-history', JSON.stringify(h.slice(0, 10)));
+}
+function clearHistory() { localStorage.removeItem('ncb-history'); render(); }
+
+// ═══════════════════════════════════════════════════════════
+//  LIVE PREVIEW
+// ═══════════════════════════════════════════════════════════
+function buildPartialCommand(a) {
+  const parts = [];
+  const pingOnly = a.purpose.length === 1 && a.purpose[0] === 'ping';
+  parts.push(pingOnly ? '-sn' : '-sT');
+  if (!pingOnly) {
+    switch (a.portScope) {
+      case 'common':   parts.push('--top-ports 20'); break;
+      case 'top100':   parts.push('--top-ports 100'); break;
+      case 'top1000':  parts.push('--top-ports 1000'); break;
+      case 'specific': case 'port-list': case 'range':
+        parts.push(a.portValue ? `-p ${a.portValue}` : '-p …'); break;
+      case 'all-tcp':  parts.push('-p-'); break;
+    }
+  }
+  if (a.serviceDetection === 'basic')    { parts.push('-sV'); }
+  if (a.serviceDetection === 'detailed') { parts.push('-sV --version-intensity 9'); }
+  if (a.osDetection === 'yes')           { parts.push('-O'); }
+  const tm = {'very-conservative':'-T1',conservative:'-T2',normal:'-T3',fast:'-T4',unknown:'-T2'};
+  parts.push(tm[a.speed] || '-T2');
+  parts.push('--reason');
+  if (a.outputFormat !== 'stdout') {
+    const f = (a.outputFile || 'resultado_nmap').replace(/[^a-zA-Z0-9_\-]/g,'_').slice(0,50);
+    if (a.outputFormat === 'text') parts.push(`-oN ${f}.txt`);
+    else if (a.outputFormat === 'xml')  parts.push(`-oX ${f}.xml`);
+    else if (a.outputFormat === 'all')  parts.push(`-oA ${f}`);
+  }
+  const target = a.targetValue.trim() || '<objetivo>';
+  return `nmap ${parts.join(' ')} ${target}`;
+}
+
+function refreshWizardPreview() {
+  const el = document.getElementById('wizard-preview-command');
+  if (el) el.textContent = buildPartialCommand(S.answers);
+}
+
+function applyPurposePreset(value, a) {
+  if (value === 'ping') {
+    Object.assign(a, { purpose:['ping'], portScope:'common', portValue:'', serviceDetection:'none', osDetection:'none' });
+  } else if (value === 'ports') {
+    Object.assign(a, { purpose:['ports'], portScope:a.environment==='production'?'top100':'top1000', portValue:'', serviceDetection:'none', osDetection:'none' });
+  } else if (value === 'services') {
+    Object.assign(a, { purpose:['services'], portScope:'top1000', portValue:'', serviceDetection:'basic', osDetection:'none' });
+  } else if (value === 'specific-ports') {
+    a.purpose = ['specific-ports'];
+    if (!['port-list','range'].includes(a.portScope)) a.portScope = 'specific';
+    if (a.serviceDetection === 'none') a.serviceDetection = 'basic';
+  } else if (value === 'inventory') {
+    Object.assign(a, { purpose:['inventory'], portScope:'top100', portValue:'', serviceDetection:'basic', osDetection:'yes', speed:a.environment==='production'?'conservative':'normal' });
+  } else if (value === 'exposure') {
+    Object.assign(a, { purpose:['exposure'], portScope:'top1000', portValue:'', serviceDetection:'basic', osDetection:'none' });
+  } else if (value === 'defensive') {
+    Object.assign(a, { purpose:['defensive'], portScope:a.environment==='production'?'top100':'top1000', portValue:'', serviceDetection:a.environment==='production'?'basic':'detailed', osDetection:a.environment==='production'?'none':'yes' });
+  }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  COMMAND PARSER  (modo "explicar comando existente")
+// ═══════════════════════════════════════════════════════════
+const FLAG_DOCS = {
+  '-sn': {label:'Ping scan (sin puertos)',desc:'Verifica qué hosts están activos sin escanear puertos.',impact:'Muy bajo',color:'green'},
+  '-sT': {label:'TCP Connect scan',desc:'Conexiones TCP completas. No requiere privilegios de root.',impact:'Moderado',color:'blue'},
+  '-sS': {label:'SYN scan (half-open)',desc:'Envía SYN y analiza la respuesta sin completar la conexión. Requiere root.',impact:'Moderado',color:'blue'},
+  '-sV': {label:'Detección de versiones',desc:'Envía sondas para identificar servicios y versiones en puertos abiertos.',impact:'Medio',color:'blue'},
+  '-O':  {label:'Detección de SO',desc:'Analiza características TCP/IP para deducir el sistema operativo.',impact:'Medio',color:'blue'},
+  '-p-': {label:'Todos los puertos TCP (1-65535)',desc:'Escanea los 65535 puertos TCP. Puede tardar mucho tiempo.',impact:'Alto',color:'amber'},
+  '--reason':{label:'Motivo de estado',desc:'Muestra por qué cada puerto está abierto, cerrado o filtrado.',impact:'Ninguno',color:'slate'},
+  '-Pn': {label:'Sin descubrimiento de host',desc:'Asume que el host está activo. Omite la fase de ping previa.',impact:'Bajo',color:'blue'},
+  '-T1': {label:'Timing Sneaky (T1)',desc:'Muy lento, mínimo impacto. Minimiza la carga sobre el objetivo.',impact:'Muy bajo',color:'green'},
+  '-T2': {label:'Timing Polite (T2)',desc:'Conservador. Respeta los recursos del sistema analizado.',impact:'Bajo',color:'green'},
+  '-T3': {label:'Timing Normal (T3)',desc:'Velocidad y timing por defecto de Nmap.',impact:'Medio',color:'blue'},
+  '-T4': {label:'Timing Aggressive (T4)',desc:'Rápido. Solo recomendado en redes locales fiables.',impact:'Medio-Alto',color:'amber'},
+  '-T5': {label:'Timing Insane (T5) ⚠',desc:'Velocidad máxima. Puede perder resultados y saturar sistemas frágiles.',impact:'Muy alto',color:'red',forbidden:true},
+  '-oN': {label:'Salida en texto normal',desc:'Guarda el resultado en un archivo de texto legible.',impact:'Ninguno',color:'slate'},
+  '-oX': {label:'Salida en XML',desc:'Guarda el resultado en XML para procesamiento automático.',impact:'Ninguno',color:'slate'},
+  '-oA': {label:'Salida en todos los formatos',desc:'Guarda resultado en texto, XML y grepable simultáneamente.',impact:'Ninguno',color:'slate'},
+  '-oG': {label:'Salida grepable',desc:'Guarda el resultado en formato grepable.',impact:'Ninguno',color:'slate'},
+  '--top-ports':{label:'Top N puertos',desc:'Escanea los N puertos más comunes según estadísticas de Nmap.',impact:'Variable',color:'blue'},
+  '--version-intensity':{label:'Intensidad de versiones',desc:'Nivel de profundidad (0-9) en la detección de servicios. Mayor = más sondas.',impact:'Variable',color:'blue'},
+  '-A': {label:'Modo agresivo ⚠',desc:'Activa SO, versiones, scripts NSE y traceroute a la vez. Muy intrusivo.',impact:'Alto',color:'red',forbidden:true},
+  '-sC':{label:'Scripts NSE por defecto ⚠',desc:'Ejecuta los scripts Nmap por defecto. Puede ser intrusivo.',impact:'Alto',color:'red',forbidden:true},
+  '--script':{label:'Scripts NSE ⚠',desc:'Ejecuta scripts del Nmap Scripting Engine. Muy amplio en capacidades.',impact:'Alto',color:'red',forbidden:true},
+  '-D': {label:'Señuelos (decoys) ⚠',desc:'Mezcla el origen del escaneo con IPs falsas para dificultar la detección.',impact:'Alto',color:'red',forbidden:true},
+  '-f': {label:'Fragmentación de paquetes ⚠',desc:'Fragmenta paquetes para evadir firewalls e IDS.',impact:'Alto',color:'red',forbidden:true},
+  '-S': {label:'Spoofing de IP origen ⚠',desc:'Falsifica la dirección IP de origen del escaneo.',impact:'Alto',color:'red',forbidden:true},
+  '-sU':{label:'UDP scan ⚠',desc:'Escanea puertos UDP. Lento y a menudo ruidoso.',impact:'Alto',color:'red',forbidden:true},
+  '--proxies':{label:'Proxies ⚠',desc:'Enruta el escaneo a través de proxies HTTP/SOCKS.',impact:'Alto',color:'red',forbidden:true},
+  '-v': {label:'Modo detallado',desc:'Muestra más información en tiempo real durante el escaneo.',impact:'Ninguno',color:'slate'},
+  '-vv':{label:'Modo muy detallado',desc:'Muestra información extendida durante el escaneo.',impact:'Ninguno',color:'slate'},
+  '-n': {label:'Sin resolución DNS',desc:'No resuelve nombres de host. Hace el escaneo más rápido.',impact:'Ninguno',color:'slate'},
+  '-6': {label:'Modo IPv6',desc:'Habilita el escaneo de objetivos con dirección IPv6.',impact:'Bajo',color:'blue'},
+  '--open':{label:'Solo puertos abiertos',desc:'Muestra únicamente los puertos en estado abierto en la salida.',impact:'Ninguno',color:'slate'},
+  '--min-rate':{label:'Tasa mínima de paquetes',desc:'Fuerza el envío de al menos N paquetes por segundo.',impact:'Variable',color:'amber'},
+  '--max-rate':{label:'Tasa máxima de paquetes',desc:'Limita el envío a un máximo de N paquetes por segundo.',impact:'Variable',color:'blue'},
+  '--exclude':{label:'Excluir hosts',desc:'Excluye las IPs o rangos especificados del escaneo.',impact:'Ninguno',color:'slate'},
+  '--scan-delay':{label:'Retardo entre sondas',desc:'Añade retardo entre sondas. Puede usarse para evadir detección.',impact:'Variable',color:'amber'},
+};
+const FLAGS_WITH_VALUE = new Set(['-p','--top-ports','--version-intensity','-oN','-oX','-oA','-oG','--script','--exclude','--min-rate','--max-rate','--scan-delay','-D','-S','-e','--source-port','--data','--mtu']);
+
+function parseNmapCommand(raw) {
+  const str = raw.trim().replace(/^sudo\s+/i,'').replace(/^nmap\s*/i,'').trim();
+  if (!str) return null;
+  const tokens = str.match(/(".*?"|'.*?'|\S+)/g) || [];
+  const args = []; let target = null;
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (!tok) continue;
+    if (!tok.startsWith('-')) { target = tok; continue; }
+    // -p80,443 combined form
+    if (tok.startsWith('-p') && tok !== '-p' && tok !== '-p-') {
+      args.push({flag:'-p',value:tok.slice(2),label:'Puertos específicos',desc:`Escanea: ${tok.slice(2)}`,impact:'Variable',color:'blue'}); continue;
+    }
+    // --flag=value form
+    const eqm = tok.match(/^(--[\w-]+)=(.+)$/);
+    if (eqm) {
+      const doc = FLAG_DOCS[eqm[1]];
+      args.push(doc ? {flag:eqm[1],value:eqm[2],...doc} : {flag:eqm[1],value:eqm[2],label:eqm[1],desc:'Opción de Nmap.',impact:'?',color:'slate',unknown:true}); continue;
+    }
+    // Flag that consumes next token
+    if (FLAGS_WITH_VALUE.has(tok)) {
+      const val = (tokens[i+1] && !tokens[i+1].startsWith('-')) ? tokens[++i] : '?';
+      const doc = FLAG_DOCS[tok];
+      args.push(doc ? {flag:tok,value:val,...doc} : {flag:tok,value:val,label:tok,desc:'Opción de Nmap.',impact:'?',color:'slate'}); continue;
+    }
+    const doc = FLAG_DOCS[tok];
+    args.push(doc ? {flag:tok,...doc} : {flag:tok,label:tok,desc:'Flag no reconocido en esta herramienta.',impact:'?',color:'slate',unknown:true});
+  }
+  return {args, target, hasForbidden: args.some(a=>a.forbidden), hasUnknown: args.some(a=>a.unknown)};
+}
+
+// ═══════════════════════════════════════════════════════════
+//  VALIDATORS
+// ═══════════════════════════════════════════════════════════
+const SHELL = /[;&|`$(){}[\]<>\n\r\\'"!*?~^]/;
+
+function hasShell(v) { return SHELL.test(v); }
+
+function validIPv4(v) {
+  const o='(25[0-5]|2[0-4]\\d|1\\d{2}|[1-9]\\d|\\d)';
+  return new RegExp(`^${o}\\.${o}\\.${o}\\.${o}$`).test(v.trim());
+}
+function validIPv6(v) {
+  return /^([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}$|^::1$|^::$|^([0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}$/.test(v.trim());
+}
+function validHostname(v) {
+  const s=v.trim().toLowerCase();
+  if(!s||s.length>253) return false;
+  const l='[a-zA-Z0-9]([a-zA-Z0-9\\-]{0,61}[a-zA-Z0-9])?';
+  return new RegExp(`^${l}(\\.${l})*$`).test(s);
+}
+function validCIDR(v) {
+  const s=v.trim();
+  const o='(25[0-5]|2[0-4]\\d|1\\d{2}|[1-9]\\d|\\d)';
+  if(!new RegExp(`^${o}\\.${o}\\.${o}\\.${o}\\/(\\d|[12]\\d|3[0-2])$`).test(s)) return false;
+  return parseInt(s.split('/')[1]) >= 16;
+}
+function validPort(v){ const s=v.trim(); if(!/^\d+$/.test(s)) return false; const p=+s; return p>=1&&p<=65535; }
+function validPortList(v){ const ps=v.split(',').map(p=>p.trim()).filter(Boolean); return ps.length>0&&ps.length<=50&&ps.every(validPort); }
+function validPortRange(v){ const m=v.trim().match(/^(\d+)-(\d+)$/); if(!m) return false; const [s,e]=[+m[1],+m[2]]; return s>=1&&e<=65535&&s<e&&e-s<=10000; }
+
+function validateTarget(type, value) {
+  const s = value.trim();
+  if(!s) return { valid:false, error:'El objetivo no puede estar vacío.' };
+  if(hasShell(s)) return { valid:false, error:'El objetivo contiene caracteres no permitidos.' };
+  if(type==='ip') {
+    if(!validIPv4(s)&&!validIPv6(s)) return { valid:false, error:'Introduce una dirección IP válida (IPv4 o IPv6).' };
+  } else if(type==='domain') {
+    if(/^https?:\/\//i.test(s)||s.includes('/')||s.includes('?')||s.includes('@'))
+      return { valid:false, error:'Solo el hostname, sin protocolo ni ruta. Ej: ejemplo.com' };
+    if(!validHostname(s)) return { valid:false, error:'Introduce un hostname o dominio válido.' };
+  } else if(type==='local') {
+    if(!validIPv4(s)&&!validHostname(s)) return { valid:false, error:'Introduce una IP o hostname de red local.' };
+  } else if(type==='cidr') {
+    if(!validCIDR(s)) return { valid:false, error:'CIDR inválido. Prefijo mínimo /16. Ej: 192.168.1.0/24' };
+  } else if(type==='list') {
+    const ts=s.split(/[\s,]+/).filter(Boolean);
+    if(!ts.length) return { valid:false, error:'Introduce al menos un objetivo.' };
+    if(ts.length>10) return { valid:false, error:'Máximo 10 objetivos.' };
+    for(const t of ts){
+      if(hasShell(t)) return { valid:false, error:`"${t}" contiene caracteres no permitidos.` };
+      if(!validIPv4(t)&&!validIPv6(t)&&!validHostname(t)) return { valid:false, error:`"${t}" no es una IP ni hostname válido.` };
+    }
+  }
+  return { valid:true };
+}
+
+function validateStep(step, a) {
+  if(step===0) return validateTarget(a.targetType, a.targetValue);
+  if(step===1) return a.purpose.length>0 ? {valid:true} : {valid:false,error:'Selecciona al menos una finalidad.'};
+  if(step===2) {
+    if(['specific','port-list','range'].includes(a.portScope)) {
+      if(!a.portValue.trim()) return {valid:false,error:'Introduce el valor del puerto.'};
+      if(a.portScope==='specific') return validPort(a.portValue) ? {valid:true} : {valid:false,error:'Puerto inválido (1-65535).'};
+      if(a.portScope==='port-list') return validPortList(a.portValue) ? {valid:true} : {valid:false,error:'Lista inválida. Ej: 80,443,8080'};
+      if(a.portScope==='range') return validPortRange(a.portValue) ? {valid:true} : {valid:false,error:'Rango inválido. Ej: 1-1000'};
+    }
+    return {valid:true};
+  }
+  return {valid:true};
+}
+
+// ═══════════════════════════════════════════════════════════
+//  GENERATOR
+// ═══════════════════════════════════════════════════════════
+const ALLOWED = new Set(['-sn','-sT','-sS','-sV','-O','-p','-p-','--top-ports',
+  '-T1','-T2','-T3','-T4','-oN','-oX','-oA','--reason','-Pn','--version-intensity']);
+
+function checkCompat(a) {
+  if(a.environment==='production'&&a.portScope==='all-tcp')
+    return {ok:false,conflictId:'all-tcp-production'};
+  if(a.environment==='production'&&a.serviceDetection==='detailed'&&a.osDetection==='yes')
+    return {ok:false,conflictId:'detailed-os-production'};
+  return {ok:true};
+}
+
+// Defines what fields to show on the conflict resolution screen for each error type
+const CONFLICTS = {
+  'all-tcp-production': {
+    reason: 'El análisis de todos los puertos TCP (1-65535) no está permitido en entornos de producción.',
+    hint: 'Cambia el alcance de puertos a algo más limitado, o indica un entorno que no sea producción.',
+    fields: [
+      {
+        key: 'portScope', label: 'Alcance de puertos',
+        options: [
+          { v:'common',   l:'Top 20 puertos',    d:'Los 20 puertos más comunes.' },
+          { v:'top100',   l:'Top 100 puertos',   d:'Los 100 más utilizados.' },
+          { v:'top1000',  l:'Top 1.000 puertos', d:'Comportamiento por defecto de Nmap.' },
+          { v:'all-tcp',  l:'Todos los puertos TCP', d:'Bloqueado en producción.', blocked:true },
+        ]
+      },
+      {
+        key: 'environment', label: 'Entorno',
+        options: [
+          { v:'production',    l:'Producción',           d:'Bloqueado con todos los puertos TCP.', blocked:true },
+          { v:'preproduction', l:'Preproducción / Staging', d:'Similar a producción sin usuarios reales.' },
+          { v:'lab',           l:'Laboratorio',          d:'Entorno de pruebas dedicado.' },
+          { v:'home',          l:'Red doméstica',        d:'Red personal propia.' },
+          { v:'educational',   l:'Entorno educativo',    d:'Laboratorio con autorización institucional.' },
+        ]
+      },
+    ]
+  },
+  'detailed-os-production': {
+    reason: 'La detección avanzada de servicios combinada con detección de SO es demasiado intrusiva para un entorno de producción.',
+    hint: 'Reduce la detección de servicios, desactiva la detección de SO, o cambia el entorno.',
+    fields: [
+      {
+        key: 'serviceDetection', label: 'Detección de servicios',
+        options: [
+          { v:'none',     l:'No — solo identificar puertos', d:'Sin detección de servicios.' },
+          { v:'basic',    l:'Básica (-sV)',                  d:'Intensidad estándar. Permitida en producción.' },
+          { v:'detailed', l:'Detallada (intensidad máxima)', d:'Bloqueada en producción cuando SO activo.', blocked:true },
+        ]
+      },
+      {
+        key: 'osDetection', label: 'Detección de sistema operativo',
+        options: [
+          { v:'none', l:'No — sin detección de SO',          d:'Desactivar resuelve el conflicto.' },
+          { v:'yes',  l:'Sí — detectar SO',                  d:'Bloqueada en producción con detección avanzada.', blocked:true },
+        ]
+      },
+      {
+        key: 'environment', label: 'Entorno',
+        options: [
+          { v:'production',    l:'Producción',              d:'Bloqueado con esta combinación.', blocked:true },
+          { v:'preproduction', l:'Preproducción / Staging', d:'Permitido.' },
+          { v:'lab',           l:'Laboratorio',             d:'Permitido.' },
+          { v:'home',          l:'Red doméstica',           d:'Permitido.' },
+          { v:'educational',   l:'Entorno educativo',       d:'Permitido.' },
+        ]
+      },
+    ]
+  },
+};
+
+function generateCommand(a) {
+  const tv = validateTarget(a.targetType, a.targetValue);
+  if(!tv.valid) throw new Error(tv.error);
+
+  const tokens=[], args=[];
+  const pingOnly = a.purpose.length===1 && a.purpose[0]==='ping';
+
+  // Scan type
+  if(pingOnly) {
+    tokens.push('-sn');
+    args.push({flag:'-sn',desc:'Ping scan — verifica si el host está activo sin escanear puertos.',impact:'Muy bajo'});
+  } else {
+    tokens.push('-sT');
+    args.push({flag:'-sT',desc:'TCP Connect scan — detecta puertos abiertos. No requiere privilegios de administrador.',impact:'Moderado'});
+  }
+
+  // Ports
+  if(!pingOnly) {
+    const pv = a.portValue;
+    const portMap = {
+      common:    ['--top-ports 20', 'Los 20 puertos TCP más comunes.','Bajo'],
+      top100:    ['--top-ports 100','Los 100 puertos más utilizados.','Bajo-Medio'],
+      top1000:   ['--top-ports 1000','Los 1000 puertos más comunes (comportamiento por defecto).','Medio'],
+      specific:  [`-p ${pv}`,`Puerto específico: ${pv}.`,'Muy bajo'],
+      'port-list':[`-p ${pv}`,`Lista de puertos: ${pv}.`,'Bajo'],
+      range:     [`-p ${pv}`,`Rango: ${pv}.`,'Medio'],
+      'all-tcp': ['-p-','Todos los puertos TCP (1-65535). Duración muy elevada.','Alto','Solo en laboratorio.'],
+    };
+    const [tok,desc,impact,warn]=portMap[a.portScope]||[];
+    if(tok){ tokens.push(tok); args.push({flag:tok,desc,impact,warn}); }
+  }
+
+  // Service detection
+  if(a.serviceDetection==='basic'){
+    tokens.push('-sV');
+    args.push({flag:'-sV',desc:'Detección básica de versiones de servicios en puertos abiertos.',impact:'Medio'});
+  } else if(a.serviceDetection==='detailed'){
+    tokens.push('-sV'); tokens.push('--version-intensity 9');
+    args.push({flag:'-sV --version-intensity 9',desc:'Detección avanzada con intensidad máxima (0-9).',impact:'Alto',warn:'Genera más tráfico y tarda más.'});
+  }
+
+  // OS detection
+  if(a.osDetection==='yes'){
+    tokens.push('-O');
+    args.push({flag:'-O',desc:'Detección del sistema operativo. Analiza la pila TCP/IP.',impact:'Medio',warn:'Requiere sudo / Administrador.'});
+  }
+
+  // Timing — capped by environment
+  let spd = a.speed==='unknown' ? 'conservative' : a.speed;
+  if(a.environment==='production' && (spd==='fast'||spd==='normal')) spd='conservative';
+  if(a.environment==='preproduction' && spd==='fast') spd='normal';
+  if(a.riskTolerance==='unknown') spd='conservative';
+  const tmap = {'very-conservative':'-T1',conservative:'-T2',normal:'-T3',fast:'-T4'};
+  const tf = tmap[spd]||'-T2';
+  const tdescs = {'-T1':'Muy lento — mínimo impacto.','-T2':'Conservador — bajo impacto, recomendado en producción.','-T3':'Normal — velocidad estándar de Nmap.','-T4':'Rápido — solo en laboratorio.'};
+  const timpact = {'-T1':'Muy bajo','-T2':'Bajo','-T3':'Medio','-T4':'Medio-Alto'};
+  const twarn = spd!==a.speed&&a.speed!=='unknown' ? 'Velocidad ajustada automáticamente según el entorno.' : undefined;
+  tokens.push(tf);
+  args.push({flag:tf,desc:tdescs[tf],impact:timpact[tf],warn:twarn});
+
+  // Always --reason
+  tokens.push('--reason');
+  args.push({flag:'--reason',desc:'Muestra el motivo técnico del estado de cada puerto (abierto, cerrado, filtrado).',impact:'Ninguno'});
+
+  // Output
+  const sf=(a.outputFile||'resultado_nmap').replace(/[^a-zA-Z0-9_\-]/g,'_').slice(0,50);
+  if(a.outputFormat==='text'){ tokens.push(`-oN ${sf}.txt`); args.push({flag:`-oN ${sf}.txt`,desc:'Guarda el resultado en texto legible.',impact:'Ninguno'}); }
+  else if(a.outputFormat==='xml'){ tokens.push(`-oX ${sf}.xml`); args.push({flag:`-oX ${sf}.xml`,desc:'Guarda en XML, compatible con otras herramientas.',impact:'Ninguno'}); }
+  else if(a.outputFormat==='all'){ tokens.push(`-oA ${sf}`); args.push({flag:`-oA ${sf}`,desc:'Guarda en todos los formatos Nmap (.nmap, .xml, .gnmap).',impact:'Ninguno'}); }
+
+  // Target
+  const target = a.targetType==='list' ? a.targetValue.split(/[\s,]+/).filter(Boolean).join(' ') : a.targetValue.trim();
+  if(hasShell(target)) throw new Error('El objetivo contiene caracteres no permitidos.');
+
+  // Allowlist check
+  for(const tok of tokens){
+    const f=tok.split(' ')[0];
+    if(!ALLOWED.has(f)) throw new Error(`Flag no permitido: ${f}`);
+  }
+
+  return `nmap ${tokens.join(' ')} ${target}`;
+}
+
+// ═══════════════════════════════════════════════════════════
+//  RISK CALCULATOR
+// ═══════════════════════════════════════════════════════════
+function calcRisk(a) {
+  let score=0; const factors=[]; const recs=[];
+
+  // Port scope
+  ({common:1,top100:1,specific:1,'port-list':1,top1000:2,range:2,'all-tcp':3}[a.portScope]||1) > 2
+    && factors.push('Análisis de todos los puertos TCP');
+  score += {common:1,top100:1,specific:1,'port-list':1,top1000:2,range:2,'all-tcp':3}[a.portScope]||1;
+
+  // Target breadth
+  if(a.targetType==='list') {
+    const n=a.targetValue.split(/[\s,]+/).filter(Boolean).length;
+    score += n>5?3:2; factors.push(`Lista de ${n} objetivos`);
+  } else if(a.targetType==='cidr') { score+=3; factors.push('Rango CIDR (múltiples sistemas)'); }
+  else score+=1;
+
+  // Detection
+  if(a.serviceDetection==='detailed'){ score+=3; factors.push('Detección avanzada de servicios'); }
+  else if(a.serviceDetection==='basic'){ score+=2; }
+  if(a.osDetection==='yes'){ score+=2; factors.push('Detección de SO habilitada'); }
+
+  // Speed
+  score += {fast:3,normal:2,conservative:1,'very-conservative':1,unknown:1}[a.speed]||1;
+  if(a.speed==='fast') factors.push('Velocidad rápida (-T4)');
+
+  // Environment
+  if(a.environment==='production'){
+    score+=3; factors.push('Entorno de producción activo');
+    recs.push('Programar en ventana de mantenimiento fuera de horas pico.');
+    recs.push('Avisar al equipo de operaciones/SOC antes de ejecutar.');
+    recs.push('Comenzar con una prueba limitada sobre un único objetivo.');
+  } else if(a.environment==='preproduction'){ score+=2; }
+  else score+=1;
+
+  if(a.riskTolerance==='unknown') recs.push('Consultar al responsable del sistema antes de ejecutar.');
+
+  const level = score<=7?'low':score<=13?'medium':'high';
+
+  recs.push('Guardar la autorización documentada antes de ejecutar.');
+  recs.push('Revisar los logs del sistema analizado tras el análisis.');
+  recs.push('No compartir el resultado con personas fuera del alcance autorizado.');
+  if(level==='high'){
+    recs.unshift('Supervisar CPU, red y disponibilidad durante el análisis.');
+    recs.unshift('Considerar dividir el análisis en partes más pequeñas.');
+  }
+
+  return { level, score, factors, recs };
+}
+
+// ═══════════════════════════════════════════════════════════
+//  HTML HELPERS
+// ═══════════════════════════════════════════════════════════
+const ic = {
+  shield:`<svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z"/></svg>`,
+  terminal:`<svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 9l3 3-3 3m5 0h3M5 20h14a2 2 0 002-2V6a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"/></svg>`,
+  check:`<svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M5 13l4 4L19 7"/></svg>`,
+  warn:`<svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4 flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>`,
+  info:`<svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4 flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>`,
+  copy:`<svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"/></svg>`,
+  sun:`<svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364-6.364l-.707.707M6.343 17.657l-.707.707m12.728 0l-.707-.707M6.343 6.343l-.707-.707M16 12a4 4 0 11-8 0 4 4 0 018 0z"/></svg>`,
+  moon:`<svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z"/></svg>`,
+  arrow:`<svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14 5l7 7m0 0l-7 7m7-7H3"/></svg>`,
+  back:`<svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 19l-7-7m0 0l7-7m-7 7h18"/></svg>`,
+  refresh:`<svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>`,
+  dl:`<svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/></svg>`,
+  zoomIn:`<svg xmlns="http://www.w3.org/2000/svg" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0zM10 7v3m0 0v3m0-3h3m-3 0H7"/></svg>`,
+  zoomOut:`<svg xmlns="http://www.w3.org/2000/svg" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0zM7 10h6"/></svg>`,
+  history:`<svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>`,
+  search:`<svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/></svg>`,
+  trash:`<svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/></svg>`,
+  eye:`<svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"/></svg>`,
+};
+
+function alertBox(type, msg, title='') {
+  const styles = {
+    warning:'bg-amber-900/30 border-amber-700 text-amber-300',
+    error:'bg-red-900/30 border-red-700 text-red-300',
+    info:'bg-blue-900/30 border-blue-700 text-blue-300',
+  };
+  const ico = type==='warning'?ic.warn:type==='error'?ic.warn:ic.info;
+  return `<div class="flex gap-3 p-4 rounded-xl border text-sm ${styles[type]||styles.info} my-3">
+    ${ico}<div>${title?`<p class="font-semibold mb-1">${title}</p>`:''}${msg}</div></div>`;
+}
+
+function optCard(id, label, desc, selected, extra='') {
+  const sel = selected
+    ? 'border-blue-500 bg-blue-950/50'
+    : 'border-slate-700 bg-slate-800 hover:border-blue-700 hover:bg-slate-750';
+  const chk = selected
+    ? `<div class="w-5 h-5 rounded-full bg-blue-600 flex items-center justify-center flex-shrink-0 text-white">${ic.check}</div>`
+    : `<div class="w-5 h-5 rounded-full border-2 border-slate-600 flex-shrink-0"></div>`;
+  return `<button type="button" class="opt-card w-full text-left rounded-xl border-2 p-4 ${sel} transition-all duration-150" data-id="${id}">
+    <div class="flex items-start gap-3">
+      <div class="flex-1"><p class="font-medium text-sm text-slate-100">${label}</p>${desc?`<p class="text-xs text-slate-400 mt-0.5 leading-relaxed">${desc}</p>`:''}</div>
+      ${chk}
+    </div>${extra}</button>`;
+}
+
+function inputField(id, label, placeholder, value, hint='', error='') {
+  return `<div class="mt-4">
+    <label for="${id}" class="block text-sm font-medium text-slate-300 mb-1.5">${label}</label>
+    <input id="${id}" type="text" autocomplete="off" spellcheck="false"
+      class="w-full px-4 py-2.5 bg-slate-900 border ${error?'border-red-500':'border-slate-600'} text-slate-100 placeholder-slate-500 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-sm"
+      placeholder="${placeholder}" value="${escHtml(value)}">
+    ${hint&&!error?`<p class="mt-1.5 text-xs text-slate-500">${hint}</p>`:''}
+    ${error?`<p class="mt-1.5 text-xs text-red-400" role="alert">${error}</p>`:''}
+  </div>`;
+}
+
+function escHtml(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+function logoSlot() {
+  return `<img src="./logo.png" alt="Logo" class="h-8 w-auto object-contain flex-shrink-0" onerror="this.style.display='none'">`;
+}
+function zoomControls() {
+  return `<div class="flex items-center gap-0.5 bg-slate-800 rounded-lg px-1 py-0.5 border border-slate-700">
+    <button data-action="zoom-out" title="Reducir (Ctrl -)" class="p-1.5 rounded text-slate-400 hover:text-slate-200 hover:bg-slate-700 transition-colors">${ic.zoomOut}</button>
+    <button data-action="zoom-reset" title="Restablecer zoom (Ctrl 0)" class="px-2 py-1 text-xs font-mono text-slate-300 hover:text-white transition-colors zoom-pct min-w-[3rem] text-center">${Math.round(zoom*100)}%</button>
+    <button data-action="zoom-in" title="Ampliar (Ctrl +)" class="p-1.5 rounded text-slate-400 hover:text-slate-200 hover:bg-slate-700 transition-colors">${ic.zoomIn}</button>
+  </div>`;
+}
+function topBar(title, showTheme=true) {
+  return `<div class="sticky top-0 z-10 bg-slate-900/90 backdrop-blur-sm border-b border-slate-800">
+    <div class="max-w-2xl mx-auto px-6 py-3 flex items-center justify-between gap-3">
+      <div class="flex items-center gap-3 min-w-0">
+        ${logoSlot()}
+        <div class="p-1.5 bg-blue-600 rounded-lg text-white flex-shrink-0">${ic.terminal}</div>
+        <span class="text-sm font-bold text-slate-300 truncate">${title}</span>
+      </div>
+      <div class="flex items-center gap-2 flex-shrink-0">
+        ${zoomControls()}
+        ${showTheme?`<button data-action="toggle-theme" aria-label="Cambiar tema" class="p-2 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-700 transition-colors">${S.theme==='dark'?ic.sun:ic.moon}</button>`:''}
+      </div>
+    </div>
+  </div>`;
+}
+
+// ═══════════════════════════════════════════════════════════
+//  SCREENS
+// ═══════════════════════════════════════════════════════════
+function renderLanding() {
+  return `<div class="min-h-screen bg-gradient-to-br from-slate-950 via-blue-950/20 to-slate-900">
+    <header class="border-b border-slate-800 bg-slate-950/80 backdrop-blur-sm sticky top-0 z-10">
+      <div class="max-w-5xl mx-auto px-6 py-3 flex items-center justify-between gap-3">
+        <div class="flex items-center gap-3 min-w-0">
+          ${logoSlot()}
+          <div class="p-2 bg-blue-600 rounded-lg text-white flex-shrink-0">${ic.terminal}</div>
+          <div class="min-w-0">
+            <p class="text-base font-bold leading-none">Nmap Command Builder</p>
+            <p class="text-xs text-slate-400 mt-0.5">Generador defensivo de comandos</p>
+          </div>
+        </div>
+        <div class="flex items-center gap-2 flex-shrink-0">
+          ${zoomControls()}
+          <button data-action="toggle-theme" aria-label="Cambiar tema" class="p-2 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors">${S.theme==='dark'?ic.sun:ic.moon}</button>
+        </div>
+      </div>
+    </header>
+    <main class="max-w-3xl mx-auto px-6 py-16">
+      <div class="text-center mb-14">
+        <div class="inline-flex items-center gap-2 px-4 py-1.5 bg-blue-900/40 text-blue-300 rounded-full text-xs font-medium mb-6">
+          ${ic.shield} Herramienta de seguridad defensiva
+        </div>
+        <h1 class="text-4xl font-bold mb-5 leading-tight">Genera comandos Nmap<br>paso a paso</h1>
+        <p class="text-lg text-slate-400 leading-relaxed max-w-2xl mx-auto">Un asistente guiado que construye el comando correcto según tu objetivo, entorno y nivel de autorización. Tú lo copias y lo ejecutas en tu terminal.</p>
+      </div>
+
+      <div class="grid sm:grid-cols-3 gap-4 mb-12">
+        ${[
+          ['Solo genera comandos','No ejecuta Nmap. El comando se genera en tu navegador y tú decides cuándo usarlo.'],
+          ['Enfoque defensivo','Sin evasión ni explotación. Solo descubrimiento, inventario y validación autorizada.'],
+          ['Sin envío de datos','Todo ocurre en tu navegador. No se envía ningún dato a servidores externos.'],
+        ].map(([t,d])=>`<div class="bg-slate-800/60 border border-slate-700 rounded-xl p-5">
+          <div class="text-blue-400 mb-3">${ic.shield}</div>
+          <p class="font-semibold text-sm mb-1.5">${t}</p>
+          <p class="text-xs text-slate-400 leading-relaxed">${d}</p>
+        </div>`).join('')}
+      </div>
+
+      <div class="mb-10 p-5 bg-amber-900/20 border border-amber-700 rounded-xl">
+        <div class="flex gap-3">
+          ${ic.warn}
+          <div>
+            <h2 class="font-semibold text-amber-300 text-sm mb-2">Aviso legal y ético — lee antes de continuar</h2>
+            <p class="text-sm text-amber-400 leading-relaxed">Esta herramienta genera comandos Nmap con fines educativos, administrativos y de seguridad defensiva. <strong>Solo debes utilizarla contra sistemas, redes o dominios propios, o cuando dispongas de autorización expresa y documentada del propietario.</strong></p>
+            <p class="text-sm text-amber-400 leading-relaxed mt-2">El análisis de redes sin autorización puede constituir un delito. Esta aplicación no puede verificar tu autorización y no asume responsabilidad por el uso indebido.</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="text-center">
+        <div class="flex flex-col sm:flex-row gap-3 justify-center">
+          <button data-action="start" class="inline-flex items-center justify-center gap-2 px-8 py-4 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl transition-colors text-base">
+            ${ic.shield} Crear análisis autorizado
+          </button>
+          <button data-action="open-analyze" class="inline-flex items-center justify-center gap-2 px-8 py-4 bg-slate-700 hover:bg-slate-600 text-slate-200 font-semibold rounded-xl transition-colors text-base">
+            ${ic.search} Explicar comando existente
+          </button>
+          <button data-action="open-analyze-output" class="inline-flex items-center justify-center gap-2 px-8 py-4 bg-slate-700 hover:bg-slate-600 text-slate-200 font-semibold rounded-xl transition-colors text-base">
+            ${ic.eye} Analizar resultado de Nmap
+          </button>
+        </div>
+        <p class="mt-4 text-xs text-slate-500">Deberás confirmar tu autorización antes de continuar con el análisis guiado</p>
+      </div>
+
+      ${(() => {
+        const hist = loadHistory();
+        if (!hist.length) return '';
+        const riskBadge = r => r==='high'?'bg-red-900/50 text-red-300 border border-red-800':r==='medium'?'bg-amber-900/50 text-amber-300 border border-amber-800':'bg-green-900/50 text-green-300 border border-green-800';
+        const riskLabel = r => r==='high'?'Alto':r==='medium'?'Medio':'Bajo';
+        return `<div class="mt-10 border-t border-slate-800 pt-8">
+          <div class="flex items-center justify-between mb-4">
+            <h2 class="text-sm font-semibold text-slate-400 flex items-center gap-2">${ic.history} Historial reciente</h2>
+            <button data-action="clear-history" class="text-xs text-slate-600 hover:text-red-400 transition-colors flex items-center gap-1">${ic.trash} Limpiar</button>
+          </div>
+          <div class="space-y-2">
+            ${hist.map((entry, idx) => `
+              <div class="flex items-start gap-3 p-3 bg-slate-800/60 border border-slate-700 rounded-lg group">
+                <div class="flex-1 min-w-0">
+                  <code class="text-xs text-blue-300 font-mono block truncate">${entry.cmd}</code>
+                  <p class="text-xs text-slate-500 mt-1">${entry.date}</p>
+                </div>
+                <span class="text-xs px-2 py-0.5 rounded-full flex-shrink-0 ${riskBadge(entry.riskLevel)}">${riskLabel(entry.riskLevel)}</span>
+                <button data-action="copy-history-${idx}" class="text-slate-600 hover:text-blue-400 transition-colors flex-shrink-0" title="Copiar">${ic.copy}</button>
+              </div>`).join('')}
+          </div>
+        </div>`;
+      })()}
+    </main>
+    <footer class="border-t border-slate-800 mt-8">
+      <div class="max-w-5xl mx-auto px-6 py-6 text-center text-xs text-slate-600">
+        Nmap Command Builder — Solo para uso en sistemas propios o autorizados. No almacena ni transmite datos.
+      </div>
+    </footer>
+  </div>`;
+}
+
+// ─────────────────────────────────────────────────────────
+function renderAuth() {
+  const a = S.auth;
+  const errs = S.showErrors;
+  function cb(key, label) {
+    const checked = a[key];
+    const err = errs && !checked;
+    return `<label class="flex gap-3 p-4 rounded-xl border-2 cursor-pointer transition-colors ${checked?'border-blue-500 bg-blue-950/30':'border-slate-700 bg-slate-800 hover:border-blue-700'}">
+      <input type="checkbox" data-auth="${key}" class="mt-0.5 h-4 w-4 rounded accent-blue-600 cursor-pointer flex-shrink-0" ${checked?'checked':''}>
+      <span class="text-sm text-slate-300 leading-relaxed">${label}</span>
+    </label>
+    ${err?`<p class="text-xs text-red-400 pl-1 mt-0.5" role="alert">Este campo es obligatorio.</p>`:''}`;
+  }
+  function opt(key, label, ph) {
+    return `<div><label class="block text-xs font-medium text-slate-400 mb-1.5">${label}</label>
+      <input type="text" data-auth="${key}" autocomplete="off"
+        class="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-200 placeholder-slate-600 focus:outline-none focus:ring-2 focus:ring-blue-500"
+        placeholder="${ph}" value="${escHtml(a[key]||'')}">
+    </div>`;
+  }
+
+  return `${topBar('Nmap Command Builder')}
+  <div class="max-w-2xl mx-auto px-6 py-12">
+    <button data-action="back-landing" class="mb-8 text-sm text-slate-500 hover:text-slate-200 flex items-center gap-1.5 transition-colors">
+      ${ic.back} Volver al inicio
+    </button>
+    <div class="flex items-center gap-3 mb-8">
+      <div class="p-2.5 bg-blue-600 rounded-xl text-white">${ic.shield}</div>
+      <div><h1 class="text-xl font-bold">Declaración de autorización</h1>
+           <p class="text-sm text-slate-400">Obligatoria antes de continuar</p></div>
+    </div>
+    ${alertBox('info','Esta herramienta <strong>no puede verificar</strong> tu autorización de forma independiente. Al marcar las casillas realizas una declaración personal sobre tu situación legal.')}
+    <div class="mt-6 space-y-3">
+      <p class="text-xs font-semibold text-slate-400 uppercase tracking-wide mb-3">Confirmaciones obligatorias *</p>
+      ${cb('confirmOwnership','Confirmo que el sistema o red es de mi propiedad o tengo autorización expresa y documentada de su propietario.')}
+      ${cb('confirmScope','Confirmo que el alcance, horario y tipo de pruebas han sido aprobados explícitamente.')}
+      ${cb('confirmEffects','Confirmo que conozco los posibles efectos de un análisis de red sobre el sistema objetivo.')}
+      ${cb('confirmNoMisuse','Confirmo que no utilizaré el comando para acceder, interrumpir o analizar sistemas sin permiso.')}
+    </div>
+    <div class="mt-8 bg-slate-800 border border-slate-700 rounded-xl p-5">
+      <p class="text-sm font-semibold text-slate-300 mb-4 flex items-center gap-2">${ic.info} Referencia de autorización <span class="text-xs font-normal text-slate-500">(opcional)</span></p>
+      <div class="grid sm:grid-cols-2 gap-4">
+        ${opt('ticket','Número de ticket','INC-12345')}
+        ${opt('reference','Referencia de autorización','AUTH-2024-001')}
+        ${opt('project','Nombre del proyecto','Auditoría Q3 2024')}
+        <div><label class="block text-xs font-medium text-slate-400 mb-1.5">Fecha de autorización</label>
+          <input type="date" data-auth="authDate"
+            class="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500"
+            value="${escHtml(a.authDate||'')}">
+        </div>
+      </div>
+    </div>
+    <button data-action="submit-auth" class="mt-8 w-full inline-flex items-center justify-center gap-2 px-6 py-3 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl transition-colors">
+      ${ic.arrow} Continuar con el cuestionario
+    </button>
+  </div>`;
+}
+
+// ─────────────────────────────────────────────────────────
+const STEPS_META = [
+  'Tipo de objetivo','Finalidad del análisis','Alcance de puertos',
+  'Detección de servicios','Detección de sistema operativo',
+  'Velocidad e impacto','Riesgo del análisis','Entorno','Formato de salida'
+];
+
+function renderStepContent(step, a, err) {
+  const e = (msg) => err ? `<p class="text-xs text-red-400 mt-2" role="alert">${msg}</p>` : '';
+
+  if(step===0) {
+    const types = [
+      ['ip','Dirección IP','Una IPv4 o IPv6 concreta.','192.0.2.10','Introduce una IP válida. Ej: 192.168.1.1'],
+      ['domain','Nombre de dominio','Solo el hostname, sin http:// ni rutas.','ejemplo.com','Sin protocolo. Ej: ejemplo.com'],
+      ['local','Equipo de red local','IP o hostname en tu red local autorizada.','192.168.1.10','IP o hostname local. Ej: 192.168.1.1'],
+      ['cidr','Rango CIDR autorizado','Rango en notación CIDR. Prefijo mínimo /16.','192.168.1.0/24','Ej: 192.168.1.0/24 (mín. /16)'],
+      ['list','Lista de objetivos','Varios IPs/hostnames separados por comas (máx. 10).','192.0.2.10, 192.0.2.11','Separa con comas. Máx. 10 entradas.'],
+    ];
+    const isMulti = ['cidr','list'].includes(a.targetType);
+    const current = types.find(t=>t[0]===a.targetType) || types[0];
+    const tv = err ? validateTarget(a.targetType, a.targetValue) : {valid:true};
+    return `<div class="grid sm:grid-cols-2 gap-3" role="listbox" aria-label="Tipo de objetivo">${
+      types.map(([val,lbl,desc])=>optCard('tt:'+val,lbl,desc,a.targetType===val)).join('')
+    }</div>
+    ${isMulti ? alertBox('warning','Los análisis sobre rangos pueden afectar a numerosos dispositivos. Confirma que <strong>todos</strong> los sistemas están dentro del alcance autorizado.') : ''}
+    ${inputField('target-value',`Objetivo (${current[1].toLowerCase()})`,current[3],a.targetValue,current[4],!tv.valid&&err?tv.error:'')}
+    <p class="mt-3 text-xs text-slate-600">Los ejemplos usan rangos RFC 5737. Introduce el objetivo real sobre el que tienes autorización.</p>`;
+  }
+
+  if(step===1) {
+    const opts = [
+      ['ping','Solo descubrir hosts activos','Genera un ping scan (-sn), sin puertos ni detección de servicios.'],
+      ['ports','Mapa rápido de puertos','Busca puertos TCP comunes sin sondas de versiones. Bajo impacto.'],
+      ['services','Servicios y versiones','Activa detección básica de versiones (-sV) sobre un alcance estándar.'],
+      ['specific-ports','Comprobar puertos concretos','Prepara el wizard para introducir un puerto o lista concreta.'],
+      ['inventory','Inventario de activos','Combina puertos frecuentes, versiones básicas y detección de sistema operativo.'],
+      ['exposure','Exposición externa','Prioriza los 1000 puertos comunes y versiones para ver qué queda visible.'],
+      ['defensive','Validar controles defensivos','Usa más detalle para comprobar reglas de firewall, alertas IDS/IPS y endurecimiento.'],
+    ];
+    return `<p class="text-sm text-slate-400 mb-4">Elige el objetivo principal del análisis. Cada opción prepara ajustes útiles que puedes revisar en los siguientes pasos.</p>
+    <div class="space-y-2" role="listbox" aria-label="Finalidad del análisis">${
+      opts.map(([v,l,d])=>optCard('purpose:'+v,l,d,a.purpose.includes(v))).join('')
+    }</div>
+    ${err&&a.purpose.length===0?alertBox('error','Selecciona al menos una finalidad.'):''}
+    ${a.purpose.length===1&&a.purpose[0]==='ping'?alertBox('info','Con solo descubrir hosts activos, el comando usará <code class="bg-blue-900/30 px-1 rounded font-mono">-sn</code> (ping scan) y no analizará puertos. Si necesitas puertos, elige otro objetivo principal.'):''}`;
+  }
+
+  if(step===2) {
+    const scopes = [
+      ['common','Puertos más comunes','Los 20 puertos TCP más utilizados según Nmap.','',''],
+      ['top100','Top 100 puertos','Los 100 puertos con más presencia en Internet.','',''],
+      ['top1000','Top 1.000 puertos','Los 1000 más comunes. Comportamiento por defecto de Nmap.','',''],
+      ['specific','Un puerto concreto','Analiza únicamente el puerto que indiques.','443','Puerto entre 1 y 65535.'],
+      ['port-list','Lista de puertos','Varios puertos separados por comas.','80,443,8080','Ej: 80,443,8080 (máx. 50)'],
+      ['range','Rango de puertos','Puertos consecutivos.','1-1000','Formato: inicio-fin (máx. diferencia 10.000)'],
+      ['all-tcp','Todos los puertos TCP','Del 1 al 65535. Puede tardar horas.','',''],
+    ];
+    const needs = ['specific','port-list','range'].includes(a.portScope);
+    const cur = scopes.find(s=>s[0]===a.portScope)||scopes[0];
+    let pvErr='';
+    if(err&&needs) {
+      if(!a.portValue.trim()) pvErr='Introduce el valor del puerto.';
+      else if(a.portScope==='specific'&&!validPort(a.portValue)) pvErr='Puerto inválido (1-65535).';
+      else if(a.portScope==='port-list'&&!validPortList(a.portValue)) pvErr='Lista inválida. Ej: 80,443,8080';
+      else if(a.portScope==='range'&&!validPortRange(a.portValue)) pvErr='Rango inválido. Ej: 1-1000';
+    }
+    return `<div class="space-y-2" role="listbox" aria-label="Alcance de puertos">${
+      scopes.map(([v,l,d])=>optCard('scope:'+v,l,d,a.portScope===v,
+        v==='all-tcp'&&a.portScope==='all-tcp'?`<p class="text-xs text-amber-400 mt-2">⚠ Puede tardar horas. Solo en laboratorio con ventana de mantenimiento.</p>`:''
+      )).join('')
+    }</div>
+    ${needs?inputField('port-value',cur[3]||'Valor del puerto',cur[4],a.portValue,cur[5],pvErr):''}
+    ${a.portScope==='all-tcp'?alertBox('warning','<strong>Análisis de todos los puertos:</strong> puede tardar horas, generará muchos logs y carga elevada. Solo en laboratorio con autorización expresa.'):''}`;
+  }
+
+  if(step===3) {
+    const opts=[
+      ['none','No — solo identificar estado de puertos','Detecta abierto/cerrado/filtrado sin identificar servicios.'],
+      ['basic','Sí — detección básica (-sV)','Identifica servicio y versión con intensidad estándar.'],
+      ['detailed','Sí — detección detallada (más tráfico)','Intensidad máxima. Mayor precisión, más tráfico y tiempo.'],
+    ];
+    return `<p class="text-sm text-slate-400 mb-4">La detección envía sondas adicionales a los puertos abiertos para identificar qué software está escuchando.</p>
+    <div class="space-y-2">${opts.map(([v,l,d])=>optCard('svc:'+v,l,d,a.serviceDetection===v)).join('')}</div>
+    ${a.serviceDetection==='detailed'?alertBox('warning','Intensidad máxima: mayor número de conexiones y tiempo considerable. Considera el impacto antes de usar en sistemas con alta disponibilidad.'):''}`;
+  }
+
+  if(step===4) {
+    const opts=[
+      ['none','No — sin detección de SO','No se intentará identificar el sistema operativo.'],
+      ['yes','Sí — cuando esté expresamente autorizado','Activa -O. Analiza la pila TCP/IP. Requiere privilegios de administrador.'],
+    ];
+    return `<p class="text-sm text-slate-400 mb-4">La detección de SO no siempre es precisa y requiere privilegios elevados.</p>
+    <div class="space-y-2">${opts.map(([v,l,d])=>optCard('os:'+v,l,d,a.osDetection===v)).join('')}</div>
+    ${a.osDetection==='yes'?alertBox('warning','<strong>Requiere sudo / Administrador.</strong> Necesita al menos un puerto abierto y uno cerrado. La precisión puede variar.'):''}`;
+  }
+
+  if(step===5) {
+    const opts=[
+      ['very-conservative','-T1 Muy conservador','Mínima velocidad. Ideal para entornos críticos o cuando quieres el mínimo impacto.'],
+      ['conservative','-T2 Conservador','Bajo impacto. Recomendada en producción cuando el análisis está autorizado.'],
+      ['normal','-T3 Normal','Velocidad estándar de Nmap. Adecuada para entornos controlados.'],
+      ['fast','-T4 Rápido','Solo en laboratorio, redes rápidas y con autorización expresa.'],
+      ['unknown','No estoy seguro','Se usará conservador (-T2) automáticamente para minimizar el impacto.'],
+    ];
+    return `<p class="text-sm text-slate-400 mb-4">La temporización controla la velocidad. Más velocidad = más impacto sobre el sistema y la red.</p>
+    <div class="space-y-2">${opts.map(([v,l,d])=>optCard('speed:'+v,l,d,a.speed===v)).join('')}</div>
+    ${a.speed==='fast'?alertBox('warning','Velocidad T4 puede saturar sistemas frágiles o redes lentas. Úsala solo si el entorno lo permite.'):''}`;
+  }
+
+  if(step===6) {
+    const opts=[
+      ['low','Bajo — entorno crítico o producción en uso','Máxima prioridad en disponibilidad. Análisis lo menos intrusivo posible.'],
+      ['medium','Medio — entorno controlado con supervisión','Impacto moderado tolerable. El equipo de operaciones está disponible.'],
+      ['high','Alto — laboratorio o entorno aislado','Sistema de pruebas dedicado. Se puede asumir mayor impacto.'],
+      ['unknown','No lo sé','Se usarán opciones de bajo impacto. Consulta al responsable antes de ejecutar.'],
+    ];
+    return `<p class="text-sm text-slate-400 mb-4">Indica el nivel de riesgo que puede asumir el entorno analizado.</p>
+    <div class="space-y-2">${opts.map(([v,l,d])=>optCard('risk:'+v,l,d,a.riskTolerance===v)).join('')}</div>
+    ${a.riskTolerance==='unknown'?alertBox('warning','Se usarán opciones de bajo impacto. <strong>Consulta con el responsable del sistema antes de ejecutar.</strong>'):''}
+    <div class="mt-4 bg-slate-800/50 border border-slate-700 rounded-xl p-4">
+      <p class="text-xs font-semibold text-slate-400 uppercase tracking-wide mb-2">Posibles efectos de un análisis Nmap</p>
+      <ul class="space-y-1">${[
+        'Generación de registros (logs) y alertas en el destino.',
+        'Incremento temporal del tráfico de red.',
+        'Posibles falsos positivos en IDS/IPS/WAF.',
+        'Sobrecarga en equipos antiguos o con recursos limitados.',
+        'Bloqueo temporal de la IP origen por firewalls o sistemas antiabuso.',
+        'Posibles implicaciones legales si se supera el alcance autorizado.',
+      ].map(f=>`<li class="flex gap-2 text-xs text-slate-500"><span class="text-amber-500 flex-shrink-0">·</span>${f}</li>`).join('')}</ul>
+    </div>`;
+  }
+
+  if(step===7) {
+    const opts=[
+      ['production','Producción','Sistemas en uso activo que prestan servicio a usuarios o clientes.'],
+      ['preproduction','Preproducción / Staging','Similar a producción pero sin usuarios reales activos.'],
+      ['lab','Laboratorio','Entorno de laboratorio o máquinas de prueba dedicadas.'],
+      ['home','Red doméstica propia','Red personal de la que soy propietario y administro.'],
+      ['educational','Entorno educativo autorizado','Laboratorio de práctica con autorización institucional.'],
+    ];
+    return `<p class="text-sm text-slate-400 mb-4">El entorno influye en las opciones disponibles y las recomendaciones de seguridad.</p>
+    <div class="space-y-2">${opts.map(([v,l,d])=>optCard('env:'+v,l,d,a.environment===v)).join('')}</div>
+    ${a.environment==='production'?alertBox('warning','<strong>Producción:</strong> la velocidad se limitará a T2 y se bloquearán análisis de todos los puertos. Programa el análisis en una ventana de mantenimiento.'):''}`;
+  }
+
+  if(step===8) {
+    const opts=[
+      ['stdout','Salida estándar (terminal)','El resultado se muestra en la terminal. No se guarda en archivo.'],
+      ['text','Guardar en texto legible (.txt)','Guarda en un archivo de texto con el formato nativo de Nmap.'],
+      ['xml','Guardar en XML (.xml)','Guarda en XML, compatible con Metasploit y otras herramientas.'],
+      ['all','Todos los formatos (-oA)','Guarda en .nmap, .xml y .gnmap simultáneamente.'],
+    ];
+    const needsFile = a.outputFormat!=='stdout';
+    let fnErr='';
+    if(err&&needsFile&&a.outputFile) {
+      if(!/^[a-zA-Z0-9_\-]+$/.test(a.outputFile)) fnErr='Solo letras, números, guiones y guiones bajos.';
+      else if(a.outputFile.length>50) fnErr='Máximo 50 caracteres.';
+    }
+    return `<div class="space-y-2">${opts.map(([v,l,d])=>optCard('out:'+v,l,d,a.outputFormat===v)).join('')}</div>
+    ${needsFile?inputField('output-file','Nombre base del archivo (sin extensión)','resultado_nmap',a.outputFile,'Solo letras, números, guiones y guiones bajos. Máx. 50 caracteres.',fnErr):''}
+    ${needsFile?alertBox('info','El archivo se creará en el directorio desde el que ejecutes Nmap en tu terminal.'):''}`;
+  }
+
+  return '';
+}
+
+function renderWizard() {
+  const step = S.step;
+  const a = S.answers;
+  const val = validateStep(step, a);
+  const err = S.showErrors && !val.valid ? val.error : '';
+  const pct = Math.round(((step+1)/9)*100);
+
+  return `${topBar('Nmap Command Builder')}
+  <div class="max-w-2xl mx-auto px-6 py-8">
+    <div class="mb-6">
+      <div class="flex justify-between items-center mb-2">
+        <p class="text-xs font-medium text-slate-500">Paso ${step+1} de 9</p>
+        <p class="text-xs font-semibold text-blue-400">${pct}%</p>
+      </div>
+      <div role="progressbar" aria-valuenow="${step+1}" aria-valuemin="1" aria-valuemax="9"
+           class="w-full h-1.5 bg-slate-700 rounded-full overflow-hidden">
+        <div class="h-full bg-blue-600 rounded-full transition-all duration-500" style="width:${pct}%"></div>
+      </div>
+    </div>
+
+    <div class="mb-6">
+      <p class="text-xs font-medium text-blue-400 uppercase tracking-wide mb-1">Paso ${step+1}</p>
+      <h2 class="text-xl font-bold">${STEPS_META[step]}</h2>
+    </div>
+
+    <div id="step-content" class="fade-in">
+      ${renderStepContent(step, a, !!S.showErrors)}
+      ${err ? `<div class="mt-3 text-sm text-red-400 font-medium">${err}</div>` : ''}
+    </div>
+
+    <div class="mt-8 p-3 bg-slate-900 border border-slate-700 rounded-xl">
+      <p class="text-xs text-slate-500 mb-1.5 flex items-center gap-1.5">${ic.terminal} Vista previa del comando</p>
+      <code id="wizard-preview-command" class="text-xs font-mono text-blue-300 break-all leading-relaxed">${buildPartialCommand(a)}</code>
+    </div>
+
+    <div class="flex items-center justify-between mt-4 pt-4 border-t border-slate-800">
+      <button data-action="wizard-prev" class="inline-flex items-center gap-2 px-5 py-2.5 bg-slate-700 hover:bg-slate-600 text-slate-200 font-medium rounded-lg transition-colors text-sm">
+        ${ic.back} ${step===0?'Autorización':'Anterior'}
+      </button>
+      <button data-action="wizard-next" class="inline-flex items-center gap-2 px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-lg transition-colors text-sm">
+        ${step===8?'Generar comando':'Siguiente'} ${ic.arrow}
+      </button>
+    </div>
+  </div>`;
+}
+
+// ─────────────────────────────────────────────────────────
+function renderResult() {
+  const { command, args, risk, authorization } = S.result;
+  const riskColor = risk.level==='low'?'green':risk.level==='medium'?'amber':'red';
+  const riskLabel = {low:'Bajo',medium:'Medio',high:'Alto'}[risk.level];
+  const tab = S.resultTab||'command';
+
+  if(risk.level==='high' && !S.highRiskConfirmed) {
+    return `<div class="min-h-screen bg-slate-950 flex items-center justify-center p-6">
+      <div class="max-w-lg w-full bg-slate-800 rounded-2xl border border-red-800 p-8 space-y-6">
+        <div class="text-center">
+          <div class="text-4xl mb-4">⚠️</div>
+          <h2 class="text-xl font-bold mb-2">Confirmación adicional requerida</h2>
+          <p class="text-sm text-slate-400">La combinación seleccionada tiene un <strong class="text-red-400">riesgo estimado alto</strong>.</p>
+        </div>
+        ${risk.factors.length?`<div class="bg-red-900/30 border border-red-800 rounded-xl p-4">
+          <p class="text-xs font-semibold text-red-300 mb-2">Factores identificados:</p>
+          ${risk.factors.map(f=>`<p class="text-xs text-red-400">· ${f}</p>`).join('')}
+        </div>`:''}
+        ${alertBox('warning','<ul class="list-disc list-inside space-y-1 mt-1"><li>Avisa al equipo de operaciones/SOC antes de ejecutar.</li><li>Programa el análisis en ventana de mantenimiento.</li><li>Supervisa CPU, red y disponibilidad.</li><li>Considera comenzar con un análisis más limitado.</li></ul>','Antes de continuar')}
+        <div class="flex flex-col gap-3">
+          <button data-action="confirm-high-risk" class="w-full py-3 bg-red-700 hover:bg-red-600 text-white font-semibold rounded-xl transition-colors">Entiendo el riesgo — Ver el comando</button>
+          <button data-action="modify-answers" class="w-full py-3 bg-slate-700 hover:bg-slate-600 text-slate-200 font-semibold rounded-xl transition-colors">Volver y reducir el impacto</button>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  const tabBtn = (id, label) =>
+    `<button data-tab="${id}" role="tab" aria-selected="${tab===id}" class="flex-shrink-0 px-4 py-2.5 text-sm font-medium border-b-2 transition-colors ${tab===id?'border-blue-500 text-blue-400':'border-transparent text-slate-400 hover:text-slate-200'}">${label}</button>`;
+
+  let tabContent = '';
+
+  if(tab==='command') {
+    tabContent = `
+      <div class="flex items-center justify-between mb-4">
+        <h2 class="text-lg font-bold">Comando generado</h2>
+        <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-sm font-medium
+          ${risk.level==='low'?'bg-green-900/30 border-green-700 text-green-400':risk.level==='medium'?'bg-amber-900/30 border-amber-700 text-amber-400':'bg-red-900/30 border-red-700 text-red-400'}">
+          <span class="w-2 h-2 rounded-full bg-${riskColor}-500"></span>Riesgo ${riskLabel}
+        </span>
+      </div>
+      ${risk.level==='high'?alertBox('error','Lee las recomendaciones antes de ejecutar. Considera dividir el análisis en partes más pequeñas.'):''}
+      <div class="rounded-xl overflow-hidden border border-slate-700 mb-4">
+        <div class="flex items-center justify-between px-4 py-2.5 bg-slate-900 border-b border-slate-700">
+          <div class="flex items-center gap-2 text-slate-400 text-xs">${ic.terminal} bash</div>
+          <button id="copy-btn" class="flex items-center gap-1.5 text-xs text-slate-400 hover:text-slate-200 px-2.5 py-1 rounded-md hover:bg-slate-700 transition-colors">
+            ${ic.copy} <span id="copy-label">Copiar</span>
+          </button>
+        </div>
+        <div class="bg-slate-900 px-4 py-4 code-scroll">
+          <code class="font-mono text-sm text-green-400 leading-relaxed whitespace-pre">${escHtml(command)}</code>
+        </div>
+      </div>
+      <p class="text-xs text-slate-600 text-center mb-6">Generado localmente. Sin envío de datos externos. Ejecuta solo en sistemas sobre los que tienes autorización.</p>
+      <div class="flex flex-wrap gap-3 justify-center">
+        <button data-action="modify-answers" class="inline-flex items-center gap-2 px-4 py-2 bg-slate-700 hover:bg-slate-600 text-slate-200 font-medium rounded-lg transition-colors text-sm">${ic.back} Modificar respuestas</button>
+        <button data-action="download-summary" class="inline-flex items-center gap-2 px-4 py-2 text-slate-400 hover:text-slate-200 hover:bg-slate-700 font-medium rounded-lg transition-colors text-sm">${ic.dl} Descargar resumen</button>
+        <button data-action="restart" class="inline-flex items-center gap-2 px-4 py-2 text-slate-400 hover:text-slate-200 hover:bg-slate-700 font-medium rounded-lg transition-colors text-sm">${ic.refresh} Nuevo análisis</button>
+      </div>`;
+  }
+
+  if(tab==='explanation') {
+    tabContent = `<h3 class="text-base font-bold mb-4">Explicación del comando</h3>
+    <div class="space-y-3">${args.map(arg=>`
+      <div class="bg-slate-800 border border-slate-700 rounded-xl overflow-hidden">
+        <div class="px-4 py-3 bg-slate-800/80 border-b border-slate-700">
+          <code class="font-mono text-sm font-semibold text-blue-400">${escHtml(arg.flag)}</code>
+        </div>
+        <div class="px-4 py-3 grid sm:grid-cols-2 gap-3">
+          <div><p class="text-xs font-medium text-slate-500 uppercase tracking-wide mb-1">Función</p>
+               <p class="text-sm text-slate-300 leading-relaxed">${escHtml(arg.desc)}</p></div>
+          <div><p class="text-xs font-medium text-slate-500 uppercase tracking-wide mb-1">Impacto estimado</p>
+               <p class="text-sm text-slate-300 leading-relaxed">${escHtml(arg.impact)}</p></div>
+        </div>
+        ${arg.warn?`<div class="px-4 pb-3"><p class="text-xs text-amber-400 bg-amber-900/20 border border-amber-800 rounded-lg px-3 py-2">${escHtml(arg.warn)}</p></div>`:''}
+      </div>`).join('')}
+    </div>`;
+  }
+
+  if(tab==='summary') {
+    const a = S.answers;
+    const now = new Date().toLocaleString('es-ES');
+    const purposeMap = {ping:'Solo descubrir hosts activos',ports:'Mapa rápido de puertos',services:'Servicios y versiones',
+      'specific-ports':'Comprobar puertos concretos',inventory:'Inventario de activos',exposure:'Exposición externa',defensive:'Validar controles defensivos'};
+    const scopeMap = {common:'Top 20',top100:'Top 100',top1000:'Top 1000',specific:'Puerto específico',
+      'port-list':'Lista de puertos',range:'Rango','all-tcp':'Todos TCP'};
+    const envMap = {production:'Producción',preproduction:'Preproducción',lab:'Laboratorio',home:'Red doméstica',educational:'Educativo autorizado'};
+    function row(l,v){ return `<div class="flex justify-between gap-4 py-2.5 border-b border-slate-700 last:border-0">
+      <span class="text-xs text-slate-500 flex-shrink-0 w-36">${l}</span>
+      <span class="text-sm text-slate-200 text-right">${v}</span></div>`; }
+
+    tabContent = `
+    <div class="space-y-5">
+      <div class="bg-slate-800 border border-slate-700 rounded-xl overflow-hidden">
+        <div class="px-5 py-4 border-b border-slate-700 flex justify-between items-center">
+          <h3 class="font-semibold">Evaluación de riesgo</h3>
+          <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-sm font-medium
+            ${risk.level==='low'?'bg-green-900/30 border-green-700 text-green-400':risk.level==='medium'?'bg-amber-900/30 border-amber-700 text-amber-400':'bg-red-900/30 border-red-700 text-red-400'}">
+            <span class="w-2 h-2 rounded-full bg-${riskColor}-500"></span>Riesgo ${riskLabel}
+          </span>
+        </div>
+        <div class="px-5 py-4 space-y-3">
+          ${risk.factors.length?`<div><p class="text-xs font-semibold text-slate-400 mb-2">Factores:</p>
+            ${risk.factors.map(f=>`<p class="text-xs text-amber-400 mb-1">· ${f}</p>`).join('')}</div>`:''}
+          <div><p class="text-xs font-semibold text-slate-400 mb-2">Recomendaciones:</p>
+            ${risk.recs.map(r=>`<p class="text-xs text-slate-400 mb-1.5 flex gap-2"><span class="text-green-500 flex-shrink-0">✓</span>${r}</p>`).join('')}</div>
+        </div>
+      </div>
+      <div class="bg-slate-800 border border-slate-700 rounded-xl overflow-hidden">
+        <div class="px-5 py-4 border-b border-slate-700"><h3 class="font-semibold">Resumen del análisis</h3></div>
+        <div class="px-5 py-2">
+          ${row('Tipo de objetivo', a.targetType)}
+          ${row('Objetivo', `<code class="font-mono text-xs bg-slate-700 px-1.5 py-0.5 rounded">${escHtml(a.targetValue)}</code>`)}
+          ${row('Finalidad', a.purpose.map(p=>purposeMap[p]||p).join(', '))}
+          ${row('Puertos', (scopeMap[a.portScope]||a.portScope)+(a.portValue?` (${a.portValue})` :''))}
+          ${row('Detección servicios', {none:'No',basic:'Básica',detailed:'Detallada'}[a.serviceDetection])}
+          ${row('Detección SO', {none:'No',yes:'Sí'}[a.osDetection])}
+          ${row('Entorno', envMap[a.environment]||a.environment)}
+        </div>
+      </div>
+      <div class="bg-slate-800 border border-slate-700 rounded-xl overflow-hidden">
+        <div class="px-5 py-4 border-b border-slate-700"><h3 class="font-semibold">Autorización declarada</h3></div>
+        <div class="px-5 py-4 space-y-2">
+          ${['Propietario o autorizado','Alcance y horario aprobado','Conoce los efectos','Sin uso malicioso'].map(l=>
+            `<div class="flex items-center gap-2.5"><span class="text-green-500">✓</span><span class="text-sm text-slate-300">${l}</span></div>`).join('')}
+          ${authorization.ticket?row('Ticket',authorization.ticket):''}
+          ${authorization.reference?row('Referencia',authorization.reference):''}
+          ${authorization.project?row('Proyecto',authorization.project):''}
+          ${authorization.authDate?row('Fecha',authorization.authDate):''}
+        </div>
+      </div>
+      <p class="text-xs text-slate-600 text-center">Generado el ${now} (hora local). No se almacena esta información.</p>
+    </div>`;
+  }
+
+  if(tab==='simulate') {
+    const simText = generateSimulatedOutput(S.answers);
+    tabContent = `
+      <div class="flex items-center justify-between mb-4 flex-wrap gap-3">
+        <div>
+          <h3 class="text-base font-bold">Simulación de salida</h3>
+          <p class="text-xs text-slate-400 mt-1">Vista previa realista de cómo se vería la salida de Nmap. Los datos son generados localmente — no representan el sistema real.</p>
+        </div>
+      </div>
+      ${alertBox('info','Esta simulación se genera localmente con datos ficticios. Es orientativa para familiarizarse con el formato de salida de Nmap.')}
+      <div class="rounded-xl overflow-hidden border border-slate-700 mt-4">
+        <div class="flex items-center justify-between px-4 py-2.5 bg-slate-900 border-b border-slate-700">
+          <div class="flex items-center gap-2 text-slate-400 text-xs">${ic.terminal} nmap output (simulado)</div>
+          <button id="copy-sim-btn" class="flex items-center gap-1.5 text-xs text-slate-400 hover:text-slate-200 px-2.5 py-1 rounded-md hover:bg-slate-700 transition-colors">
+            ${ic.copy} <span id="copy-sim-label">Copiar</span>
+          </button>
+        </div>
+        <div class="bg-slate-900 px-4 py-4 code-scroll">
+          <pre class="font-mono text-xs text-green-400 leading-relaxed whitespace-pre" id="sim-output">${escHtml(simText)}</pre>
+        </div>
+      </div>`;
+  }
+
+  if(tab==='calculator') {
+    const est = estimateScan(S.answers);
+    const rc = est.riskColor;
+    const statCard = (label, value, sub) => `
+      <div class="bg-slate-800 border border-slate-700 rounded-xl p-4 text-center">
+        <p class="text-2xl font-bold text-slate-100 mb-1">${value}</p>
+        <p class="text-xs font-medium text-slate-400">${label}</p>
+        ${sub ? `<p class="text-xs text-slate-500 mt-1">${sub}</p>` : ''}
+      </div>`;
+    tabContent = `
+      <h3 class="text-base font-bold mb-1">Duración e impacto estimado</h3>
+      <p class="text-xs text-slate-400 mb-5">Estimación orientativa. Los tiempos reales dependen de la red, el hardware y la disponibilidad del objetivo.</p>
+      <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-6">
+        ${statCard('Tiempo estimado', est.fmt(est.seconds), `con ${['T1','T2','T3','T4'][['very-conservative','conservative','normal','fast'].indexOf(est.speed)||1] || 'T2'}`)}
+        ${statCard('Hosts', est.fmtN(est.hosts), 'objetivo' + (est.hosts !== 1 ? 's' : ''))}
+        ${statCard('Puertos', est.fmtN(est.ports), 'por host')}
+        ${statCard('Paquetes totales', est.fmtN(est.totalPackets), 'aprox.')}
+      </div>
+      <div class="grid sm:grid-cols-2 gap-4 mb-6">
+        <div class="bg-slate-800 border border-slate-700 rounded-xl p-4">
+          <p class="text-xs font-semibold text-slate-400 uppercase tracking-wide mb-3">Tráfico de red</p>
+          <div class="space-y-2">
+            <div class="flex justify-between text-sm"><span class="text-slate-400">Velocidad media</span><span class="font-mono text-slate-200">${est.fmtBps(est.bps)}</span></div>
+            <div class="flex justify-between text-sm"><span class="text-slate-400">Paquetes/segundo</span><span class="font-mono text-slate-200">${est.fmtN(est.pps)} pps</span></div>
+          </div>
+        </div>
+        <div class="bg-slate-800 border border-slate-700 rounded-xl p-4">
+          <p class="text-xs font-semibold text-slate-400 uppercase tracking-wide mb-3">Impacto sobre la red</p>
+          <div class="flex items-center gap-3">
+            <span class="inline-block w-3 h-3 rounded-full ${rc==='red'?'bg-red-500':rc==='amber'?'bg-amber-500':'bg-green-500'}"></span>
+            <span class="text-sm font-semibold ${rc==='red'?'text-red-300':rc==='amber'?'text-amber-300':'text-green-300'} capitalize">${est.risk}</span>
+          </div>
+          ${est.tips.length ? `<ul class="mt-3 space-y-1.5">${est.tips.map(t=>`<li class="text-xs text-slate-400 flex gap-2"><span class="text-amber-400 flex-shrink-0">·</span>${t}</li>`).join('')}</ul>` : `<p class="text-xs text-slate-500 mt-2">Sin advertencias para esta configuración.</p>`}
+        </div>
+      </div>`;
+  }
+
+  return `${topBar('Resultado del análisis')}
+  <div class="sticky top-[57px] z-10 bg-slate-900/90 backdrop-blur-sm border-b border-slate-800">
+    <div class="max-w-3xl mx-auto px-6 flex gap-1 overflow-x-auto" role="tablist">
+      ${tabBtn('command','Comando')}
+      ${tabBtn('simulate','Simulación')}
+      ${tabBtn('calculator','Duración')}
+      ${tabBtn('explanation','Explicación')}
+      ${tabBtn('summary','Resumen')}
+    </div>
+  </div>
+  <div class="max-w-3xl mx-auto px-6 py-8 fade-in">${tabContent}</div>`;
+}
+
+// ═══════════════════════════════════════════════════════════
+//  ANALYZE OUTPUT SCREEN  (analizar salida real de Nmap)
+// ═══════════════════════════════════════════════════════════
+function renderAnalyzeOutput() {
+  const p = S.parsedOutput;
+  const riskCls = {critical:'bg-red-900/40 border-red-700 text-red-300', high:'bg-red-900/20 border-red-800 text-red-400', medium:'bg-amber-900/20 border-amber-800 text-amber-300', low:'bg-green-900/20 border-green-800 text-green-300', info:'bg-slate-800 border-slate-700 text-slate-300'};
+  const riskLabel = {critical:'Crítico ⚠',high:'Alto',medium:'Medio',low:'Bajo',info:'Info'};
+
+  const resultHtml = !p ? '' : (() => {
+    const totalOpen = p.critical.length + p.high.length + p.medium.length + p.low.length;
+    const summaryBar = `
+      <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-6">
+        ${[['Crítico','critical','red',p.critical.length],['Alto','high','orange',p.high.length],['Medio','medium','amber',p.medium.length],['Bajo / Info','low','green',p.low.length+p.hosts.flatMap(h=>h.ports).filter(pt=>pt.risk==='info'&&pt.state==='open').length]].map(([l,_r,color,n])=>
+          `<div class="p-3 rounded-xl border ${n>0?(color==='red'?'bg-red-900/30 border-red-700':color==='orange'?'bg-red-900/20 border-red-800':color==='amber'?'bg-amber-900/20 border-amber-800':'bg-green-900/20 border-green-800'):'bg-slate-800 border-slate-700'} text-center">
+            <p class="text-2xl font-bold ${n>0?(color==='red'?'text-red-300':color==='orange'?'text-red-400':color==='amber'?'text-amber-300':'text-green-300'):'text-slate-500'}">${n}</p>
+            <p class="text-xs text-slate-400 mt-1">${l}</p>
+          </div>`).join('')}
+      </div>`;
+
+    const hostsHtml = p.hosts.map(h => {
+      const openPorts = h.ports.filter(pt => pt.state === 'open');
+      if (!openPorts.length && !h.latency) return '';
+      return `<div class="mb-6 bg-slate-800 border border-slate-700 rounded-xl overflow-hidden">
+        <div class="px-5 py-3 border-b border-slate-700 flex items-center justify-between flex-wrap gap-2">
+          <div>
+            <code class="font-mono text-sm font-bold text-blue-300">${escHtml(h.ip)}</code>
+            ${h.label !== h.ip ? `<span class="text-xs text-slate-400 ml-2">${escHtml(h.label)}</span>` : ''}
+          </div>
+          ${h.latency ? `<span class="text-xs text-slate-500">latencia ${h.latency}s</span>` : ''}
+          ${h.os ? `<span class="text-xs text-slate-400 bg-slate-700 px-2 py-1 rounded">${escHtml(h.os)}</span>` : ''}
+        </div>
+        ${openPorts.length ? `<div class="divide-y divide-slate-700">
+          ${openPorts.map(pt => `<div class="px-5 py-3 ${pt.risk==='critical'?'bg-red-950/30':pt.risk==='high'?'bg-red-950/10':''}">
+            <div class="flex items-start gap-3 flex-wrap">
+              <code class="font-mono text-sm font-semibold text-slate-200 w-20 flex-shrink-0">${pt.port}/${pt.proto}</code>
+              <div class="flex-1 min-w-0">
+                <div class="flex items-center gap-2 flex-wrap mb-0.5">
+                  <span class="font-medium text-sm">${escHtml(pt.label || pt.svc)}</span>
+                  <span class="text-xs px-2 py-0.5 rounded-full border ${riskCls[pt.risk] || riskCls.info}">${riskLabel[pt.risk] || 'Info'}</span>
+                </div>
+                ${pt.version ? `<p class="text-xs text-slate-400 mb-1 font-mono">${escHtml(pt.version)}</p>` : ''}
+                ${pt.why ? `<p class="text-xs text-slate-500 leading-relaxed">${escHtml(pt.why)}</p>` : ''}
+              </div>
+            </div>
+          </div>`).join('')}
+        </div>` : `<p class="px-5 py-4 text-sm text-slate-500">Sin puertos abiertos detectados.</p>`}
+      </div>`;
+    }).join('');
+
+    const noHosts = !p.hosts.filter(h => h.ports.some(pt => pt.state === 'open') || h.latency).length;
+
+    return `
+      ${p.hostsUp ? `<div class="mb-4 flex items-center gap-4 flex-wrap">
+        <p class="text-sm text-slate-300">${p.hostsUp} host${p.hostsUp!=='1'?'s':''} activo${p.hostsUp!=='1'?'s':''} · ${totalOpen} puerto${totalOpen!==1?'s':''} abierto${totalOpen!==1?'s':''} · ${p.scanTime}s</p>
+      </div>` : ''}
+      ${p.critical.length ? alertBox('error', `Puertos críticos detectados: ${p.critical.map(pt=>`<strong>${pt.port}/${pt.proto} (${pt.label})</strong>`).join(', ')}. Requieren acción inmediata.`, 'Hallazgos críticos') : ''}
+      ${summaryBar}
+      ${noHosts ? alertBox('warning', 'No se encontraron puertos abiertos en la salida. ¿Pegaste la salida completa?') : hostsHtml}`;
+  })();
+
+  return `${topBar('Analizar resultado Nmap')}
+  <div class="max-w-3xl mx-auto px-6 py-8">
+    <button data-action="back-analyze-output" class="mb-6 text-sm text-slate-500 hover:text-slate-200 flex items-center gap-1.5 transition-colors">
+      ${ic.back} Volver al inicio
+    </button>
+    <h2 class="text-xl font-bold mb-1">Analizar resultado de Nmap</h2>
+    <p class="text-sm text-slate-400 mb-6">Pega la salida de texto de Nmap y obtén un análisis de riesgo por puerto.</p>
+
+    <textarea id="output-input" rows="8" spellcheck="false"
+      placeholder="Pega aquí la salida de nmap...\n\nStarting Nmap 7.94...\nNmap scan report for 192.168.1.1\nHost is up (0.00089s latency).\nPORT     STATE SERVICE\n22/tcp   open  ssh\n..."
+      class="w-full bg-slate-900 border border-slate-700 rounded-xl p-4 font-mono text-xs text-green-400 placeholder-slate-600 focus:outline-none focus:border-blue-500 resize-none mb-4"
+    >${escHtml(S.analyzeOutputText)}</textarea>
+    <div class="flex gap-3 mb-8">
+      <button data-action="parse-output" class="inline-flex items-center gap-2 px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl transition-colors text-sm">
+        ${ic.search} Analizar resultado
+      </button>
+      ${p ? `<button data-action="clear-output" class="inline-flex items-center gap-2 px-4 py-2.5 text-slate-400 hover:text-slate-200 hover:bg-slate-700 rounded-xl transition-colors text-sm">${ic.trash} Limpiar</button>` : ''}
+    </div>
+    ${resultHtml}
+  </div>`;
+}
+
+// ═══════════════════════════════════════════════════════════
+//  ANALYZE SCREEN  (explicar comando existente)
+// ═══════════════════════════════════════════════════════════
+function renderAnalyze() {
+  const parsed = S.analyzed;
+  const colorMap = {green:'bg-green-900/30 border-green-700 text-green-300', blue:'bg-blue-900/30 border-blue-700 text-blue-300', amber:'bg-amber-900/30 border-amber-700 text-amber-300', red:'bg-red-900/30 border-red-700 text-red-300', slate:'bg-slate-800 border-slate-600 text-slate-300'};
+
+  const resultHtml = !parsed ? '' : `
+    ${parsed.hasForbidden ? alertBox('error',
+      'Este comando contiene flags peligrosas o de evasión (marcadas en rojo). Úsalo solo si tienes autorización explícita y comprendes sus implicaciones.',
+      '⚠ Flags peligrosas detectadas') : ''}
+    ${parsed.hasUnknown ? alertBox('warning','Algunos flags no están en la base de conocimiento de esta herramienta y se muestran sin descripción detallada.','Flags no reconocidos') : ''}
+
+    ${parsed.target ? `<div class="mb-4 p-3 bg-slate-800 border border-slate-700 rounded-xl">
+      <p class="text-xs text-slate-500 mb-1">Objetivo detectado</p>
+      <code class="text-sm font-mono text-blue-300">${parsed.target}</code>
+    </div>` : `<div class="mb-4 p-3 bg-amber-900/20 border border-amber-700 rounded-xl text-xs text-amber-400">No se detectó objetivo en el comando.</div>`}
+
+    <div class="space-y-3">
+      ${parsed.args.map(arg => {
+        const cls = colorMap[arg.color] || colorMap.slate;
+        return `<div class="p-4 rounded-xl border ${cls}">
+          <div class="flex items-start justify-between gap-3 flex-wrap">
+            <div class="flex-1 min-w-0">
+              <div class="flex items-center gap-2 flex-wrap mb-1">
+                <code class="text-sm font-mono font-bold">${arg.flag}${arg.value ? ' '+arg.value : ''}</code>
+                <span class="text-xs font-medium opacity-80">${arg.label}</span>
+                ${arg.forbidden ? '<span class="text-xs bg-red-800/60 text-red-300 px-1.5 py-0.5 rounded">Peligroso</span>' : ''}
+                ${arg.unknown ? '<span class="text-xs bg-slate-700 text-slate-400 px-1.5 py-0.5 rounded">Desconocido</span>' : ''}
+              </div>
+              <p class="text-xs opacity-70 leading-relaxed">${arg.desc}</p>
+            </div>
+            <span class="text-xs opacity-60 whitespace-nowrap">Impacto: ${arg.impact}</span>
+          </div>
+        </div>`;
+      }).join('')}
+    </div>`;
+
+  return `${topBar('Explicar comando Nmap')}
+  <div class="max-w-2xl mx-auto px-6 py-8">
+    <button data-action="back-analyze" class="mb-6 text-sm text-slate-500 hover:text-slate-200 flex items-center gap-1.5 transition-colors">
+      ${ic.back} Volver al inicio
+    </button>
+    <div class="mb-2">
+      <h2 class="text-xl font-bold mb-1">Explicar comando existente</h2>
+      <p class="text-sm text-slate-400">Pega un comando Nmap y obtén una explicación de cada argumento.</p>
+    </div>
+
+    <div class="mt-6 mb-4">
+      <label for="analyze-input" class="block text-xs font-medium text-slate-400 mb-2">Comando Nmap</label>
+      <textarea id="analyze-input" rows="3" spellcheck="false"
+        placeholder="nmap -sV -T2 --top-ports 100 192.168.1.0/24"
+        class="w-full bg-slate-900 border border-slate-700 rounded-xl p-3 font-mono text-sm text-blue-300 placeholder-slate-600 focus:outline-none focus:border-blue-500 resize-none"
+      >${S.analyzeCmd}</textarea>
+    </div>
+    <button data-action="parse-cmd" class="inline-flex items-center gap-2 px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl transition-colors text-sm mb-8">
+      ${ic.search} Analizar comando
+    </button>
+
+    ${resultHtml}
+  </div>`;
+}
+
+// ═══════════════════════════════════════════════════════════
+//  CONFLICT RESOLUTION SCREEN
+// ═══════════════════════════════════════════════════════════
+function renderConflict() {
+  const conflict = CONFLICTS[S.conflictId];
+  if(!conflict) return '';
+
+  // Check whether current selections already resolve the conflict
+  const stillConflicting = !checkCompat(S.answers).ok;
+
+  function conflictOptCard(fieldKey, opt) {
+    const selected = S.answers[fieldKey] === opt.v;
+    if(opt.blocked) {
+      return `<div class="w-full text-left rounded-xl border-2 border-red-800/40 bg-red-950/20 p-4">
+        <div class="flex items-start gap-3">
+          <div class="w-5 h-5 rounded-full border-2 border-red-800/60 flex-shrink-0 mt-0.5"></div>
+          <div class="flex-1 min-w-0">
+            <div class="flex items-center gap-2 flex-wrap">
+              <p class="font-medium text-sm text-red-400/70 line-through">${opt.l}</p>
+              <span class="text-xs bg-red-900/50 text-red-400 border border-red-800/60 px-2 py-0.5 rounded-full">Bloqueado</span>
+            </div>
+            <p class="text-xs text-red-500/60 mt-0.5 leading-relaxed">${opt.d}</p>
+          </div>
+        </div>
+      </div>`;
+    }
+    const sel = selected
+      ? 'border-blue-500 bg-blue-950/50'
+      : 'border-slate-700 bg-slate-800 hover:border-blue-700';
+    const chk = selected
+      ? `<div class="w-5 h-5 rounded-full bg-blue-600 flex items-center justify-center flex-shrink-0 mt-0.5 text-white">${ic.check}</div>`
+      : `<div class="w-5 h-5 rounded-full border-2 border-slate-600 flex-shrink-0 mt-0.5"></div>`;
+    return `<button type="button" class="opt-card w-full text-left rounded-xl border-2 p-4 ${sel} transition-all duration-150" data-id="fix:${fieldKey}:${opt.v}">
+      <div class="flex items-start gap-3">
+        <div class="flex-1"><p class="font-medium text-sm text-slate-100">${opt.l}</p>
+          <p class="text-xs text-slate-400 mt-0.5 leading-relaxed">${opt.d}</p></div>
+        ${chk}
+      </div>
+    </button>`;
+  }
+
+  const resolvedBanner = !stillConflicting
+    ? `<div class="mb-6 flex items-center gap-3 p-4 bg-green-900/30 border border-green-700 rounded-xl text-green-300 text-sm font-medium">
+        <span class="text-lg">✓</span> Conflicto resuelto — ya puedes generar el comando.
+       </div>`
+    : '';
+
+  return `${topBar('Resolver conflicto')}
+  <div class="max-w-2xl mx-auto px-6 py-8">
+    <button data-action="conflict-back" class="mb-6 text-sm text-slate-500 hover:text-slate-200 flex items-center gap-1.5 transition-colors">
+      ${ic.back} Volver al cuestionario completo
+    </button>
+
+    <div class="mb-6 p-5 bg-red-900/20 border border-red-800 rounded-xl">
+      <div class="flex gap-3">
+        ${ic.warn}
+        <div>
+          <h2 class="font-semibold text-red-300 mb-1.5">Combinación incompatible</h2>
+          <p class="text-sm text-red-400 leading-relaxed">${conflict.reason}</p>
+          <p class="text-sm text-slate-400 mt-2 leading-relaxed">${conflict.hint}</p>
+        </div>
+      </div>
+    </div>
+
+    ${resolvedBanner}
+
+    ${conflict.fields.map(field => `
+      <div class="mb-8">
+        <h3 class="text-sm font-semibold text-slate-300 mb-3 flex items-center gap-2">
+          ${field.label}
+          ${S.answers[field.key] && !conflict.fields.find(f=>f.key===field.key)?.options.find(o=>o.v===S.answers[field.key])?.blocked
+            ? `<span class="text-xs text-green-400 font-normal">(seleccionado: ${field.options.find(o=>o.v===S.answers[field.key])?.l||S.answers[field.key]})</span>`
+            : ''}
+        </h3>
+        <div class="space-y-2">
+          ${field.options.map(opt => conflictOptCard(field.key, opt)).join('')}
+        </div>
+      </div>
+    `).join('')}
+
+    <div class="flex flex-col sm:flex-row gap-3 pt-4 border-t border-slate-800">
+      <button data-action="conflict-generate"
+        class="flex-1 inline-flex items-center justify-center gap-2 py-3 font-semibold rounded-xl transition-colors
+          ${!stillConflicting ? 'bg-blue-600 hover:bg-blue-700 text-white' : 'bg-slate-700 text-slate-500 cursor-not-allowed'}"
+        ${stillConflicting ? 'disabled aria-disabled="true"' : ''}>
+        ${ic.arrow} Generar comando
+      </button>
+      <button data-action="conflict-back" class="flex-1 py-3 bg-slate-700 hover:bg-slate-600 text-slate-200 font-semibold rounded-xl transition-colors">
+        Cuestionario completo
+      </button>
+    </div>
+  </div>`;
+}
+
+// ═══════════════════════════════════════════════════════════
+//  RENDER
+// ═══════════════════════════════════════════════════════════
+function render() {
+  const app = document.getElementById('app');
+  if(S.screen==='landing') app.innerHTML = renderLanding();
+  else if(S.screen==='auth') app.innerHTML = renderAuth();
+  else if(S.screen==='wizard') app.innerHTML = renderWizard();
+  else if(S.screen==='analyze') app.innerHTML = renderAnalyze();
+  else if(S.screen==='analyze-output') app.innerHTML = renderAnalyzeOutput();
+  else if(S.screen==='conflict') app.innerHTML = renderConflict();
+  else if(S.screen==='result') app.innerHTML = renderResult();
+  bindEvents();
+}
+
+function go(screen) { S.screen=screen; S.showErrors=false; render(); window.scrollTo(0,0); }
+
+// ═══════════════════════════════════════════════════════════
+//  EVENTS
+// ═══════════════════════════════════════════════════════════
+function bindEvents() {
+  const app = document.getElementById('app');
+
+  // Option cards
+  app.querySelectorAll('.opt-card').forEach(el => {
+    el.addEventListener('click', () => {
+      const id = el.dataset.id;
+      const parts = id.split(':');
+      const prefix = parts[0];
+      const a = S.answers;
+
+      if(prefix==='fix') {
+        // Conflict resolution: fix:fieldKey:optValue
+        const fieldKey = parts[1];
+        const optValue = parts.slice(2).join(':');
+        a[fieldKey] = optValue;
+        // Only update conflictId if a *different* conflict emerged; if resolved, keep
+        // the current ID so renderConflict() can display the "resolved" banner.
+        const compat = checkCompat(a);
+        if(!compat.ok) S.conflictId = compat.conflictId;
+      } else {
+        const val = parts.slice(1).join(':');
+        if(prefix==='tt') { a.targetType=val; a.targetValue=''; }
+        else if(prefix==='purpose') applyPurposePreset(val, a);
+        else if(prefix==='scope') { a.portScope=val; a.portValue=''; }
+        else if(prefix==='svc') a.serviceDetection=val;
+        else if(prefix==='os') a.osDetection=val;
+        else if(prefix==='speed') a.speed=val;
+        else if(prefix==='risk') a.riskTolerance=val;
+        else if(prefix==='env') a.environment=val;
+        else if(prefix==='out') a.outputFormat=val;
+      }
+
+      S.showErrors=false;
+      render();
+    });
+  });
+
+  // Text inputs
+  const tv = app.querySelector('#target-value');
+  if(tv) tv.addEventListener('input', e => { S.answers.targetValue=e.target.value; refreshWizardPreview(); });
+
+  const pv = app.querySelector('#port-value');
+  if(pv) pv.addEventListener('input', e => { S.answers.portValue=e.target.value; refreshWizardPreview(); });
+
+  const of = app.querySelector('#output-file');
+  if(of) of.addEventListener('input', e => { S.answers.outputFile=e.target.value; refreshWizardPreview(); });
+
+  const ai = app.querySelector('#analyze-input');
+  if(ai) ai.addEventListener('input', e => { S.analyzeCmd = e.target.value; });
+
+  const oi = app.querySelector('#output-input');
+  if(oi) oi.addEventListener('input', e => { S.analyzeOutputText = e.target.value; });
+
+  const copySimBtn = app.querySelector('#copy-sim-btn');
+  if(copySimBtn) {
+    copySimBtn.addEventListener('click', async () => {
+      const text = document.querySelector('#sim-output')?.textContent || '';
+      try {
+        await navigator.clipboard.writeText(text);
+        const lbl = document.querySelector('#copy-sim-label');
+        if(lbl){ lbl.textContent='¡Copiado!'; setTimeout(()=>{ if(lbl) lbl.textContent='Copiar'; },2000); }
+      } catch { alert('Copia manual:\n\n' + text); }
+    });
+  }
+
+  // Auth checkboxes
+  app.querySelectorAll('[data-auth]').forEach(el => {
+    el.addEventListener('change', e => {
+      const k = el.dataset.auth;
+      S.auth[k] = el.type==='checkbox' ? e.target.checked : e.target.value;
+      render();
+    });
+    el.addEventListener('input', e => {
+      const k = el.dataset.auth;
+      S.auth[k] = e.target.value;
+    });
+  });
+
+  // Tabs
+  app.querySelectorAll('[data-tab]').forEach(el => {
+    el.addEventListener('click', () => { S.resultTab=el.dataset.tab; render(); });
+  });
+
+  // Copy button
+  const copyBtn = app.querySelector('#copy-btn');
+  if(copyBtn) {
+    copyBtn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(S.result.command);
+        const lbl=document.querySelector('#copy-label');
+        if(lbl){ lbl.textContent='¡Copiado!'; setTimeout(()=>{ if(lbl) lbl.textContent='Copiar'; },2000); }
+      } catch { alert('Copia manual:\n\n' + S.result.command); }
+    });
+  }
+
+  // Action buttons
+  app.querySelectorAll('[data-action]').forEach(el => {
+    el.addEventListener('click', () => handleAction(el.dataset.action));
+  });
+}
+
+function handleAction(action) {
+  if(action==='zoom-in')    { zoomIn(); return; }
+  if(action==='zoom-out')   { zoomOut(); return; }
+  if(action==='zoom-reset') { zoomReset(); return; }
+  if(action==='toggle-theme') {
+    S.theme = S.theme==='dark'?'light':'dark';
+    applyTheme(); render();
+  }
+  else if(action==='start') go('auth');
+  else if(action==='back-landing') go('landing');
+  else if(action==='open-analyze') { S.analyzed=null; go('analyze'); }
+  else if(action==='back-analyze') go('landing');
+  else if(action==='open-analyze-output') { S.parsedOutput=null; go('analyze-output'); }
+  else if(action==='back-analyze-output') go('landing');
+  else if(action==='parse-output') { S.parsedOutput = parseNmapOutput(S.analyzeOutputText); render(); }
+  else if(action==='clear-output') { S.parsedOutput=null; S.analyzeOutputText=''; render(); }
+  else if(action==='parse-cmd') {
+    const result = parseNmapCommand(S.analyzeCmd);
+    S.analyzed = result;
+    render();
+    if(result) setTimeout(()=>{ document.querySelector('#analyze-input')?.scrollIntoView({behavior:'smooth',block:'nearest'}); },50);
+  }
+  else if(action==='clear-history') { clearHistory(); }
+  else if(action.startsWith('copy-history-')) {
+    const idx = parseInt(action.split('-').pop());
+    const h = loadHistory();
+    if(h[idx]) {
+      navigator.clipboard.writeText(h[idx].cmd).catch(()=> alert('Copia manual:\n\n'+h[idx].cmd));
+    }
+  }
+  else if(action==='submit-auth') {
+    const a = S.auth;
+    if(!a.confirmOwnership||!a.confirmScope||!a.confirmEffects||!a.confirmNoMisuse) {
+      S.showErrors=true; render(); return;
+    }
+    S.step=0; go('wizard');
+  }
+  else if(action==='wizard-prev') {
+    if(S.step===0) go('auth');
+    else { S.step--; S.showErrors=false; render(); window.scrollTo(0,0); }
+  }
+  else if(action==='wizard-next') {
+    const val = validateStep(S.step, S.answers);
+    if(!val.valid) { S.showErrors=true; render(); return; }
+    if(S.step===8) {
+      // Generate
+      const compat = checkCompat(S.answers);
+      if(!compat.ok) { S.conflictId=compat.conflictId; go('conflict'); return; }
+      try {
+        const r2 = generateCommandFull(S.answers);
+        const risk = calcRisk(S.answers);
+        S.result = { command: r2.command, args: r2.args, risk, authorization: {...S.auth} };
+        S.resultTab = 'command';
+        S.highRiskConfirmed = false;
+        saveToHistory(r2.command, risk.level);
+        go('result');
+      } catch(e) { alert('Error al generar: ' + e.message); }
+    } else { S.step++; S.showErrors=false; render(); window.scrollTo(0,0); }
+  }
+  else if(action==='conflict-back') { S.screen='wizard'; S.step=8; S.showErrors=false; render(); window.scrollTo(0,0); }
+  else if(action==='conflict-generate') {
+    const compat = checkCompat(S.answers);
+    if(compat.ok) {
+      try {
+        const r2 = generateCommandFull(S.answers);
+        const risk = calcRisk(S.answers);
+        S.result = { command: r2.command, args: r2.args, risk, authorization: {...S.auth} };
+        S.resultTab = 'command';
+        S.highRiskConfirmed = false;
+        saveToHistory(r2.command, risk.level);
+        go('result');
+      } catch(e) { alert('Error al generar: ' + e.message); }
+    }
+  }
+  else if(action==='confirm-high-risk') { S.highRiskConfirmed=true; render(); }
+  else if(action==='modify-answers') { S.screen='wizard'; S.step=0; render(); window.scrollTo(0,0); }
+  else if(action==='restart') {
+    S.answers={targetType:'ip',targetValue:'',purpose:['ports'],portScope:'top1000',portValue:'',
+      serviceDetection:'none',osDetection:'none',speed:'conservative',riskTolerance:'low',
+      environment:'lab',outputFormat:'stdout',outputFile:''};
+    S.auth={confirmOwnership:false,confirmScope:false,confirmEffects:false,confirmNoMisuse:false,
+            ticket:'',reference:'',project:'',authDate:''};
+    S.result=null; S.step=0;
+    go('landing');
+  }
+  else if(action==='download-summary') {
+    const r = S.result;
+    const a = S.answers;
+    const now = new Date().toLocaleString('es-ES');
+    const lines = [
+      '============================================================',
+      '  NMAP COMMAND BUILDER — RESUMEN',
+      '============================================================',
+      '', `Generado: ${now}`, '',
+      '--- COMANDO ---', r.command, '',
+      '--- OBJETIVO ---', `Tipo: ${a.targetType}`, `Valor: ${r.target}`, '',
+      '--- RIESGO ---', `Nivel: ${r.risk.level.toUpperCase()}`,
+      ...r.risk.factors.map(f=>`  · ${f}`), '',
+      '--- RECOMENDACIONES ---', ...r.risk.recs.map(rec=>`  · ${rec}`), '',
+      '--- AUTORIZACIÓN ---',
+      `  Propietario/autorizado: Sí`, `  Alcance aprobado: Sí`,
+      `  Conoce efectos: Sí`, `  Sin uso malicioso: Sí`,
+      r.authorization.ticket?`  Ticket: ${r.authorization.ticket}`:'',
+      r.authorization.reference?`  Referencia: ${r.authorization.reference}`:'',
+      '============================================================',
+    ].filter(l=>l!==undefined);
+    const blob = new Blob([lines.join('\n')], {type:'text/plain;charset=utf-8'});
+    const url = URL.createObjectURL(blob);
+    const a2 = document.createElement('a');
+    a2.href=url; a2.download=`nmap-resumen-${Date.now()}.txt`; a2.click();
+    URL.revokeObjectURL(url);
+  }
+}
+
+// ─── Full command generator (also returns arg details for result screen)
+function generateCommandFull(a) {
+  const { valid, error } = validateTarget(a.targetType, a.targetValue);
+  if(!valid) throw new Error(error);
+
+  const tokens=[], args=[];
+  const pingOnly = a.purpose.length===1 && a.purpose[0]==='ping';
+
+  if(pingOnly) {
+    tokens.push('-sn');
+    args.push({flag:'-sn',desc:'Ping scan — verifica si el host está activo sin escanear puertos.',impact:'Muy bajo'});
+  } else {
+    tokens.push('-sT');
+    args.push({flag:'-sT',desc:'TCP Connect scan — detecta puertos abiertos. No requiere privilegios de administrador.',impact:'Moderado'});
+  }
+  if(!pingOnly) {
+    const pv = a.portValue;
+    const portCfg = {
+      common:    [['--top-ports','20'],'Los 20 puertos TCP más comunes.','Bajo'],
+      top100:    [['--top-ports','100'],'Los 100 puertos más utilizados.','Bajo-Medio'],
+      top1000:   [['--top-ports','1000'],'Los 1000 puertos más comunes.','Medio'],
+      specific:  [['-p',pv],`Puerto específico: ${pv}.`,'Muy bajo'],
+      'port-list':[['-p',pv],`Lista de puertos: ${pv}.`,'Bajo'],
+      range:     [['-p',pv],`Rango: ${pv}.`,'Medio'],
+      'all-tcp': [['-p-'],`Todos los puertos TCP (1-65535).`,'Alto','Solo en laboratorio.'],
+    };
+    const cfg = portCfg[a.portScope];
+    if(cfg){
+      const [parts,desc,impact,warn]=cfg;
+      tokens.push(parts.join(' '));
+      args.push({flag:parts.join(' '),desc,impact,warn});
+    }
+  }
+  if(a.serviceDetection==='basic'){
+    tokens.push('-sV');
+    args.push({flag:'-sV',desc:'Detección básica de versiones de servicios.',impact:'Medio'});
+  } else if(a.serviceDetection==='detailed'){
+    tokens.push('-sV'); tokens.push('--version-intensity 9');
+    args.push({flag:'-sV --version-intensity 9',desc:'Detección avanzada con intensidad máxima.',impact:'Alto',warn:'Más tráfico y tiempo.'});
+  }
+  if(a.osDetection==='yes'){
+    tokens.push('-O');
+    args.push({flag:'-O',desc:'Detección del sistema operativo.',impact:'Medio',warn:'Requiere sudo / Administrador.'});
+  }
+  let spd=a.speed==='unknown'?'conservative':a.speed;
+  if(a.environment==='production'&&(spd==='fast'||spd==='normal')) spd='conservative';
+  if(a.environment==='preproduction'&&spd==='fast') spd='normal';
+  if(a.riskTolerance==='unknown') spd='conservative';
+  const tmap={'very-conservative':'-T1',conservative:'-T2',normal:'-T3',fast:'-T4'};
+  const tf=tmap[spd]||'-T2';
+  const tdesc={'-T1':'Muy lento — mínimo impacto.','-T2':'Conservador — bajo impacto.','-T3':'Normal — velocidad estándar.','-T4':'Rápido — solo en laboratorio.'};
+  const timpa={'-T1':'Muy bajo','-T2':'Bajo','-T3':'Medio','-T4':'Medio-Alto'};
+  tokens.push(tf);
+  args.push({flag:tf,desc:tdesc[tf],impact:timpa[tf]});
+  tokens.push('--reason');
+  args.push({flag:'--reason',desc:'Muestra el motivo técnico del estado de cada puerto.',impact:'Ninguno'});
+  const sf=(a.outputFile||'resultado_nmap').replace(/[^a-zA-Z0-9_\-]/g,'_').slice(0,50);
+  if(a.outputFormat==='text'){tokens.push(`-oN ${sf}.txt`);args.push({flag:`-oN ${sf}.txt`,desc:'Guarda en texto legible.',impact:'Ninguno'});}
+  else if(a.outputFormat==='xml'){tokens.push(`-oX ${sf}.xml`);args.push({flag:`-oX ${sf}.xml`,desc:'Guarda en XML.',impact:'Ninguno'});}
+  else if(a.outputFormat==='all'){tokens.push(`-oA ${sf}`);args.push({flag:`-oA ${sf}`,desc:'Guarda en .nmap, .xml y .gnmap.',impact:'Ninguno'});}
+  const target=a.targetType==='list'?a.targetValue.split(/[\s,]+/).filter(Boolean).join(' '):a.targetValue.trim();
+  for(const tok of tokens){ const f=tok.split(' ')[0]; if(!ALLOWED.has(f)) throw new Error(`Flag no permitido: ${f}`); }
+  return { command:`nmap ${tokens.join(' ')} ${target}`, args, target };
+}
+
+// ═══════════════════════════════════════════════════════════
+//  BOOT
+// ═══════════════════════════════════════════════════════════
+render();
+</script>
+</body>
+</html>

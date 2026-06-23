@@ -1,0 +1,13 @@
+{
+  "name": "Nmap Command Builder",
+  "short_name": "NmapBuilder",
+  "description": "Generador defensivo de comandos Nmap paso a paso",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#2563eb",
+  "lang": "es",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}
